@@ -1,5 +1,4 @@
 const readline = require('node:readline');
-const { createRequire } = require('node:module');
 const fs = require('node:fs');
 const path = require('node:path');
 const nodePrefix = process.env.PREFIX || path.dirname(path.dirname(process.execPath));
@@ -14,15 +13,13 @@ if (!process.env.FCC_CLAUDE_AGENT_SDK_PATH) {
     if (fs.existsSync(globalSdkEntry)) sdkPath = globalSdkEntry;
   }
 }
-const { query, createSdkMcpServer, tool } = require(sdkPath);
+const { query } = require(sdkPath);
 try {
   fs.accessSync(path.join(sdkDirectory, 'package.json'));
 } catch {
   sdkDirectory = path.dirname(sdkPath);
 }
-const { z } = createRequire(path.join(sdkDirectory, 'package.json'))('zod');
 const { ClaudeTextStream, ClaudeUsageStream } = require('./claude_agent_stream.cjs');
-const { DeviceToolRpc, createPhoneToolServer } = require('./claude_device_tool_bridge.cjs');
 const { playwrightServer } = require('./claude_playwright.cjs');
 
 const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -30,7 +27,6 @@ const lines = input[Symbol.asyncIterator]();
 const pending = new Map();
 let nextPermission = 0;
 const send = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
-const deviceTools = new DeviceToolRpc({ send });
 
 async function readInput() {
   const value = await lines.next();
@@ -46,7 +42,6 @@ async function main() {
     send({type: 'fork', sessionId: result.sessionId});
     return;
   }
-  const phoneServer = createPhoneToolServer({ createSdkMcpServer, tool, z, rpc: deviceTools });
   const playwright = process.env.FCC_PLAYWRIGHT_MCP === '1'
     ? await playwrightServer({
         sessionId: request.sessionId,
@@ -64,10 +59,9 @@ async function main() {
     permissionMode: request.permissionMode,
     settingSources: ['user', 'project', 'local'],
     strictMcpConfig: true,
-    tools: request.webSearch ? ['AskUserQuestion', 'WebSearch', 'WebFetch'] : ['AskUserQuestion'],
-    disallowedTools: ['Bash', 'Read', 'Write', 'Edit', 'MultiEdit', 'Glob', 'Grep', 'NotebookEdit', ...(request.webSearch ? [] : ['WebFetch', 'WebSearch']), 'Agent', 'Task', 'TodoWrite'],
+    tools: ['AskUserQuestion', 'Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep', ...(request.webSearch ? ['WebSearch', 'WebFetch'] : [])],
+    disallowedTools: ['MultiEdit', 'NotebookEdit', 'Agent', 'Task', 'TodoWrite', ...(request.webSearch ? [] : ['WebFetch', 'WebSearch'])],
     mcpServers: {
-      phone: phoneServer,
       ...(playwright ? {playwright: playwright.config} : {}),
     },
     env: request.env,
@@ -75,7 +69,7 @@ async function main() {
     systemPrompt: {
       type: 'preset',
       preset: 'claude_code',
-      append: 'At the beginning of each user turn, before your first tool call, briefly tell the user what you intend to do in their language. All project file access and shell commands must use the mcp__phone__* tools, which run on the user Android device. Never use server-side tools for files or commands. Use paths relative to the phone shared-storage workspace. Use mcp__playwright__* tools for web browsing; this browser runs in the existing Google Cloud Shell session.',
+      append: 'At the beginning of each user turn, before your first tool call, briefly tell the user what you intend to do in their language. Use the built-in Read, Write, Edit, Glob, Grep, and Bash tools directly in this Termux environment for project files and commands. Keep work within the user-selected working directory unless they ask otherwise. Use mcp__playwright__* tools for browser work when that MCP is configured.',
       snapshot: false,
     },
     pathToClaudeCodeExecutable: request.binary,
@@ -125,8 +119,6 @@ async function main() {
             ? { behavior: 'allow', updatedInput: message.input }
             : { behavior: 'deny', message: message.message || 'The user declined this action.' });
         }
-      } else if (message.type === 'device_tool_result') {
-        deviceTools.resolve(message);
       }
     }
     closePrompt();
@@ -159,7 +151,6 @@ async function main() {
     process.exitCode = 1;
   } finally {
     if (playwright) await playwright.close().catch(() => {});
-    deviceTools.close();
     closePrompt();
     input.close();
     process.stdin.pause();
