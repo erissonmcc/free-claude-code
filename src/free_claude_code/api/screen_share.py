@@ -9,13 +9,16 @@ import os
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
+
+from free_claude_code.core.json_types import JsonObject
+from free_claude_code.core.openai_responses import OpenAIResponsesRequest
 
 from .admin_security import require_loopback_admin
 
@@ -23,6 +26,7 @@ MAX_FRAME_BYTES = 4 * 1024 * 1024
 JPEG_MAGIC = b"\xff\xd8"
 DEFAULT_STALE_TIMEOUT_MS = 35_000
 ALLOWED_HARNESSES = frozenset({"claude", "codex", "antigravity"})
+FCC_MAIN_AGENT_MARKER = "[fcc:main-agent]"
 
 ScreenShareHarness = Literal["claude", "codex", "antigravity"]
 
@@ -59,6 +63,139 @@ def build_caption(snapshot: ScreenShareSnapshot) -> str:
         'O último quadro marcado como "AGORA" é o estado atual da tela. '
         "Use isso como feedback visual em tempo real para o seu trabalho atual."
     )
+
+
+def _has_opt_out_header(headers: Mapping[str, str] | None) -> bool:
+    if not headers:
+        return False
+    for key, value in headers.items():
+        if key.lower() == "x-fcc-no-screen-share":
+            return value.strip().lower() in {"1", "true", "yes"}
+    return False
+
+
+def _system_has_main_agent_marker(system: object) -> bool:
+    if isinstance(system, str):
+        return FCC_MAIN_AGENT_MARKER in system
+    if isinstance(system, list):
+        for block in system:
+            if isinstance(block, Mapping):
+                text = block.get("text")
+                if isinstance(text, str) and FCC_MAIN_AGENT_MARKER in text:
+                    return True
+    return False
+
+
+def is_eligible_claude_request(
+    raw: Mapping[str, Any],
+    headers: Mapping[str, str] | None,
+    fcc_session_id: str | None,
+) -> bool:
+    if not fcc_session_id or not fcc_session_id.strip():
+        return False
+    if _has_opt_out_header(headers):
+        return False
+    tools = raw.get("tools")
+    if not isinstance(tools, list) or not tools:
+        return False
+    if "messages" in raw:
+        messages = raw.get("messages")
+        if not isinstance(messages, list) or not messages:
+            return False
+    return _system_has_main_agent_marker(raw.get("system"))
+
+
+def inject_claude_storyboard(
+    raw: JsonObject, snapshot: ScreenShareSnapshot
+) -> JsonObject:
+    caption_block: JsonObject = {
+        "type": "text",
+        "text": build_caption(snapshot),
+    }
+    image_block: JsonObject = {
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": "image/jpeg",
+            "data": snapshot.storyboard_b64,
+        },
+    }
+    messages = raw.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return dict(raw)
+
+    copied_messages = list(messages)
+    last_message = copied_messages[-1]
+    if isinstance(last_message, Mapping) and last_message.get("role") == "user":
+        content = last_message.get("content")
+        if isinstance(content, list):
+            new_content: list[Any] = [*content, caption_block, image_block]
+        elif isinstance(content, str):
+            new_content = (
+                [{"type": "text", "text": content}, caption_block, image_block]
+                if content
+                else [caption_block, image_block]
+            )
+        else:
+            new_content = [caption_block, image_block]
+        copied_messages[-1] = {**last_message, "content": new_content}
+    else:
+        copied_messages.append(
+            {
+                "role": "user",
+                "content": [caption_block, image_block],
+            }
+        )
+    return {**raw, "messages": copied_messages}
+
+
+def is_eligible_codex_request(
+    request_data: OpenAIResponsesRequest,
+    headers: Mapping[str, str] | None,
+    fcc_session_id: str | None,
+) -> bool:
+    if not fcc_session_id or not fcc_session_id.strip():
+        return False
+    if _has_opt_out_header(headers):
+        return False
+    if not isinstance(request_data.tools, list) or not request_data.tools:
+        return False
+    if request_data.stream is False:
+        return False
+    if not request_data.model or not request_data.model.strip():
+        return False
+    return request_data.input not in (None, "", [])
+
+
+def inject_codex_storyboard(
+    request_data: OpenAIResponsesRequest, snapshot: ScreenShareSnapshot
+) -> OpenAIResponsesRequest:
+    injected_message: JsonObject = {
+        "type": "message",
+        "role": "user",
+        "content": [
+            {"type": "input_text", "text": build_caption(snapshot)},
+            {
+                "type": "input_image",
+                "image_url": f"data:image/jpeg;base64,{snapshot.storyboard_b64}",
+            },
+        ],
+    }
+    raw_input = request_data.input
+    if isinstance(raw_input, list):
+        new_input: list[Any] = [*raw_input, injected_message]
+    elif isinstance(raw_input, str):
+        new_input = [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": raw_input}],
+            },
+            injected_message,
+        ]
+    else:
+        new_input = [injected_message]
+    return request_data.model_copy(update={"input": new_input})
 
 
 class ScreenShareStore:

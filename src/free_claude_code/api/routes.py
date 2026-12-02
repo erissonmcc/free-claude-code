@@ -1,5 +1,6 @@
 """FastAPI route handlers."""
 
+import re
 from collections.abc import Mapping
 from typing import Annotated, Any, cast
 
@@ -28,6 +29,7 @@ from free_claude_code.core.json_types import JsonObject
 from free_claude_code.core.openai_responses import OpenAIResponsesRequest
 from free_claude_code.core.trace import trace_event
 
+from . import screen_share
 from .compact_history import restore_compact_history
 from .dependencies import (
     get_services,
@@ -48,8 +50,34 @@ from .ports import ApiServices
 from .request_errors import ordinary_application_error_response
 from .request_ids import get_request_id
 from .response_streams import bind_response_lifetime
+from .screen_share import (
+    ScreenShareSnapshot,
+    inject_claude_storyboard,
+    inject_codex_storyboard,
+    is_eligible_claude_request,
+    is_eligible_codex_request,
+)
 
 router = APIRouter()
+
+_VISION_REJECTION_RE = re.compile(r"(?:image|vision|media|multimodal)", re.IGNORECASE)
+
+
+def _is_vision_rejection_error(exc: ApplicationError) -> bool:
+    return exc.status_code == 400 and bool(_VISION_REJECTION_RE.search(exc.message or ""))
+
+
+def _is_vision_rejection_response(response: object) -> bool:
+    if not isinstance(response, Response) or response.status_code != 400:
+        return False
+    body = getattr(response, "body", b"")
+    if isinstance(body, (bytes, bytearray)):
+        text = body.decode("utf-8", errors="ignore")
+    elif isinstance(body, str):
+        text = body
+    else:
+        return False
+    return bool(_VISION_REJECTION_RE.search(text))
 
 
 def _provider_resolver(lease: RequestRuntimeLease) -> ProviderResolver:
@@ -62,6 +90,7 @@ async def _create_messages_response(
     *,
     request_id: str,
     request_headers: Mapping[str, str] | None = None,
+    fcc_session_id: str | None = None,
 ) -> object:
     lease: RequestRuntimeLease | None = None
     try:
@@ -80,15 +109,17 @@ async def _create_messages_response(
         native = resolved is not None and supports_native_messages(
             resolved.primary.provider_id
         )
+        original_native_request: NativeMessagesRequest | None = None
+        original_messages_request: MessagesRequest | None = None
         if native:
             try:
-                native_request = NativeMessagesRequest(raw)
+                original_native_request = NativeMessagesRequest(raw)
             except NativeMessagesError as error:
                 raise InvalidRequestError(str(error)) from error
         else:
             if not isinstance(request_data, MessagesRequest):
                 try:
-                    request_data = MessagesRequest.model_validate(raw)
+                    original_messages_request = MessagesRequest.model_validate(raw)
                 except ValidationError as error:
                     raise RequestValidationError(
                         [
@@ -97,7 +128,27 @@ async def _create_messages_response(
                         ],
                         body=raw,
                     ) from error
+            else:
+                original_messages_request = request_data
             await lease.wait_for_token_estimation()
+
+        injected_snapshot: ScreenShareSnapshot | None = None
+        active_native_request = original_native_request
+        active_messages_request = original_messages_request
+        if is_eligible_claude_request(raw, request_headers, fcc_session_id):
+            injected_snapshot = await screen_share.SCREEN_SHARE_STORE.claim_for_injection(
+                harness="claude",
+                session_id=fcc_session_id,
+            )
+            if injected_snapshot is not None:
+                injected_raw = inject_claude_storyboard(raw, injected_snapshot)
+                if native:
+                    active_native_request = NativeMessagesRequest(injected_raw)
+                else:
+                    active_messages_request = MessagesRequest.model_validate(
+                        injected_raw
+                    )
+
         handler = MessagesHandler(
             lease.settings,
             web_tools=services.web_tools,
@@ -108,15 +159,53 @@ async def _create_messages_response(
             model_info_lookup=lease.model_info,
             usage_recorder=services.admin.record_token_usage,
         )
-        if native:
-            assert resolved is not None
-            response = await handler.create_native(
-                router.route_native_messages(native_request, resolved),
-                request_id=request_id,
+
+        async def _dispatch(
+            *,
+            native_req: NativeMessagesRequest | None,
+            messages_req: MessagesRequest | None,
+        ) -> object:
+            if native:
+                assert resolved is not None and native_req is not None
+                return await handler.create_native(
+                    router.route_native_messages(native_req, resolved),
+                    request_id=request_id,
+                )
+            assert messages_req is not None
+            return await handler.create(messages_req, request_id=request_id)
+
+        try:
+            response = await _dispatch(
+                native_req=active_native_request,
+                messages_req=active_messages_request,
             )
+        except ApplicationError as exc:
+            if injected_snapshot is not None and _is_vision_rejection_error(exc):
+                logger.warning(
+                    "Screen-share image rejected by upstream (status=400, request_id={}); "
+                    "retrying once without screen-share attachment: {}",
+                    request_id,
+                    exc.message,
+                )
+                response = await _dispatch(
+                    native_req=original_native_request,
+                    messages_req=original_messages_request,
+                )
+            else:
+                raise
         else:
-            assert isinstance(request_data, MessagesRequest)
-            response = await handler.create(request_data, request_id=request_id)
+            if injected_snapshot is not None and _is_vision_rejection_response(
+                response
+            ):
+                logger.warning(
+                    "Screen-share image rejected by upstream HTTP 400 response (request_id={}); "
+                    "retrying once without screen-share attachment",
+                    request_id,
+                )
+                response = await _dispatch(
+                    native_req=original_native_request,
+                    messages_req=original_messages_request,
+                )
     except ApplicationError as exc:
         if lease is not None:
             await lease.release()
@@ -139,11 +228,21 @@ async def _create_responses_response(
     *,
     request_id: str,
     request_headers: Mapping[str, str] | None = None,
+    fcc_session_id: str | None = None,
 ) -> object:
     lease: RequestRuntimeLease | None = None
     try:
         lease = await services.requests.acquire()
         await lease.wait_for_token_estimation()
+        original_request_data = request_data
+        injected_snapshot: ScreenShareSnapshot | None = None
+        if is_eligible_codex_request(request_data, request_headers, fcc_session_id):
+            injected_snapshot = await screen_share.SCREEN_SHARE_STORE.claim_for_injection(
+                harness="codex",
+                session_id=fcc_session_id,
+            )
+            if injected_snapshot is not None:
+                request_data = inject_codex_storyboard(request_data, injected_snapshot)
         handler = ResponsesHandler(
             lease.settings,
             provider_resolver=_provider_resolver(lease),
@@ -152,7 +251,33 @@ async def _create_responses_response(
             model_info_lookup=lease.model_info,
             usage_recorder=services.admin.record_token_usage,
         )
-        response = await handler.create(request_data, request_id=request_id)
+        try:
+            response = await handler.create(request_data, request_id=request_id)
+        except ApplicationError as exc:
+            if injected_snapshot is not None and _is_vision_rejection_error(exc):
+                logger.warning(
+                    "Screen-share image rejected by upstream (status=400, request_id={}); "
+                    "retrying once without screen-share attachment: {}",
+                    request_id,
+                    exc.message,
+                )
+                response = await handler.create(
+                    original_request_data, request_id=request_id
+                )
+            else:
+                raise
+        else:
+            if injected_snapshot is not None and _is_vision_rejection_response(
+                response
+            ):
+                logger.warning(
+                    "Screen-share image rejected by upstream HTTP 400 response (request_id={}); "
+                    "retrying once without screen-share attachment",
+                    request_id,
+                )
+                response = await handler.create(
+                    original_request_data, request_id=request_id
+                )
     except ApplicationError as exc:
         if lease is not None:
             await lease.release()
@@ -189,7 +314,26 @@ async def create_message(
     )
 
 
+@router.post("/s/{fcc_session_id}/v1/messages")
+async def create_session_message(
+    fcc_session_id: str,
+    request: Request,
+    request_data: Annotated[dict[str, Any], Body()],
+    services: ApiServices = Depends(get_services),
+    _auth=Depends(require_anthropic_proxy_auth),
+):
+    """Session-scoped Anthropic Messages route enabling live screen-share injection."""
+    return await _create_messages_response(
+        services,
+        cast(JsonObject, request_data),
+        request_id=get_request_id(request),
+        request_headers=request.headers,
+        fcc_session_id=fcc_session_id,
+    )
+
+
 @router.api_route("/v1/messages", methods=["HEAD", "OPTIONS"])
+@router.api_route("/s/{fcc_session_id}/v1/messages", methods=["HEAD", "OPTIONS"])
 async def probe_messages(_auth=Depends(require_anthropic_proxy_auth)):
     return _probe_response("POST, HEAD, OPTIONS")
 
@@ -210,12 +354,32 @@ async def create_response(
     )
 
 
+@router.post("/s/{fcc_session_id}/v1/responses")
+async def create_session_response(
+    fcc_session_id: str,
+    request: Request,
+    request_data: OpenAIResponsesRequest,
+    services: ApiServices = Depends(get_services),
+    _auth=Depends(require_proxy_auth),
+):
+    """Session-scoped OpenAI Responses route enabling live screen-share injection."""
+    return await _create_responses_response(
+        services,
+        request_data,
+        request_id=get_request_id(request),
+        request_headers=request.headers,
+        fcc_session_id=fcc_session_id,
+    )
+
+
 @router.api_route("/v1/responses", methods=["HEAD", "OPTIONS"])
+@router.api_route("/s/{fcc_session_id}/v1/responses", methods=["HEAD", "OPTIONS"])
 async def probe_responses(_auth=Depends(require_proxy_auth)):
     return _probe_response("POST, HEAD, OPTIONS")
 
 
 @router.post("/v1/messages/count_tokens")
+@router.post("/s/{fcc_session_id}/v1/messages/count_tokens")
 async def count_tokens(
     request: Request,
     request_data: Annotated[dict[str, Any], Body()],
@@ -261,6 +425,9 @@ async def count_tokens(
 
 
 @router.api_route("/v1/messages/count_tokens", methods=["HEAD", "OPTIONS"])
+@router.api_route(
+    "/s/{fcc_session_id}/v1/messages/count_tokens", methods=["HEAD", "OPTIONS"]
+)
 async def probe_count_tokens(_auth=Depends(require_anthropic_proxy_auth)):
     return _probe_response("POST, HEAD, OPTIONS")
 
@@ -297,6 +464,11 @@ async def probe_health():
     response_model=ModelsListResponse,
     response_model_exclude_none=True,
 )
+@router.get(
+    "/s/{fcc_session_id}/v1/models",
+    response_model=ModelsListResponse,
+    response_model_exclude_none=True,
+)
 async def list_models(
     view: ModelCatalogView | None = None,
     x_fcc_model_view: ModelCatalogView | None = Header(default=None),
@@ -315,6 +487,11 @@ async def list_models(
 
 @router.get(
     "/v1/models/{model_id:path}",
+    response_model=ModelResponse,
+    response_model_exclude_none=True,
+)
+@router.get(
+    "/s/{fcc_session_id}/v1/models/{model_id:path}",
     response_model=ModelResponse,
     response_model_exclude_none=True,
 )
