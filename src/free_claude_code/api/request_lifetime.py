@@ -4,6 +4,8 @@ import asyncio
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from .screen_share import normalize_session_proxy_path
+
 _CLIENT_OWNED_PATHS = frozenset(
     {
         "/v1/messages",
@@ -84,7 +86,8 @@ class ClientRequestLifetimeMiddleware:
 
 
 def _owns_client_lifetime(scope: Scope) -> bool:
-    path = scope.get("path")
+    raw_path = scope.get("path")
+    path = normalize_session_proxy_path(raw_path) if isinstance(raw_path, str) else None
     return scope["type"] == "http" and (
         (scope.get("method") == "POST" and path in _CLIENT_OWNED_PATHS)
         or (

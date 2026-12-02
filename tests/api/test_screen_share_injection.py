@@ -1,17 +1,21 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import os
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
+from starlette.datastructures import Headers
+from starlette.types import ASGIApp, Message, Scope
 
 from free_claude_code.api import routes, screen_share
 from free_claude_code.api.dependencies import (
@@ -19,6 +23,8 @@ from free_claude_code.api.dependencies import (
     require_anthropic_proxy_auth,
     require_proxy_auth,
 )
+from free_claude_code.api.request_ids import RequestCorrelationMiddleware
+from free_claude_code.api.request_lifetime import ClientRequestLifetimeMiddleware
 from free_claude_code.api.screen_share import (
     FCC_MAIN_AGENT_MARKER,
     ScreenShareSnapshot,
@@ -27,6 +33,7 @@ from free_claude_code.api.screen_share import (
     inject_codex_storyboard,
     is_eligible_claude_request,
     is_eligible_codex_request,
+    normalize_session_proxy_path,
 )
 from free_claude_code.application.errors import InvalidRequestError
 from free_claude_code.application.model_catalog import CatalogModel
@@ -770,3 +777,156 @@ const {progressSummaries} = require(process.argv[1]);
     assert sum_out["seenEnv"]["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8082"
     assert sum_out["seenEnv"]["KEEP"] == "ok"
     assert sum_out["originalBase"] == "http://127.0.0.1:8082/s/sess-1"
+
+
+def test_normalize_session_proxy_path() -> None:
+    assert normalize_session_proxy_path("/s/abc-123/v1/messages") == "/v1/messages"
+    assert normalize_session_proxy_path("/s/abc-123/v1/responses") == "/v1/responses"
+    assert (
+        normalize_session_proxy_path("/s/abc-123/v1/messages/count_tokens")
+        == "/v1/messages/count_tokens"
+    )
+    assert normalize_session_proxy_path("/s/abc-123/v1/models") == "/v1/models"
+    assert normalize_session_proxy_path("/v1/messages") == "/v1/messages"
+    assert normalize_session_proxy_path("/v1/responses") == "/v1/responses"
+    assert normalize_session_proxy_path("/health") == "/health"
+    assert normalize_session_proxy_path("/s//v1/messages") == "/s//v1/messages"
+    assert normalize_session_proxy_path("/s/a/b/v1/messages") == "/s/a/b/v1/messages"
+
+
+def _make_http_scope(path: str, *, method: str = "POST") -> Scope:
+    return cast(
+        Scope,
+        {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "http_version": "1.1",
+            "method": method,
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode(),
+            "query_string": b"",
+            "headers": [],
+            "client": None,
+            "server": None,
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("POST", "/s/sess-1/v1/messages"),
+        ("POST", "/s/sess-1/v1/responses"),
+        ("POST", "/s/sess-1/v1/messages/count_tokens"),
+        ("GET", "/s/sess-1/v1/models"),
+    ],
+)
+async def test_client_request_lifetime_middleware_cancels_session_scoped_paths(
+    method: str, path: str
+) -> None:
+    started = asyncio.Event()
+    cancelled = False
+
+    async def app(_scope: Scope, _receive, _send) -> None:
+        nonlocal cancelled
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    async def receive() -> Message:
+        await started.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(_message: Message) -> None:
+        return None
+
+    await ClientRequestLifetimeMiddleware(cast(ASGIApp, app))(
+        _make_http_scope(path, method=method), receive, send
+    )
+    assert cancelled is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "path", "expects_openai_header"),
+    [
+        ("POST", "/s/sess-1/v1/messages", False),
+        ("POST", "/s/sess-1/v1/responses", True),
+        ("GET", "/s/sess-1/v1/models", True),
+    ],
+)
+async def test_request_correlation_middleware_handles_session_scoped_paths(
+    method: str, path: str, expects_openai_header: bool
+) -> None:
+    sent: list[Message] = []
+    seen_request_id: str | None = None
+
+    async def app(scope: Scope, _receive, send) -> None:
+        nonlocal seen_request_id
+        seen_request_id = scope["state"]["fcc_request_id"]
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"{}", "more_body": False})
+
+    async def receive() -> Message:
+        return {"type": "http.disconnect"}
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    await RequestCorrelationMiddleware(cast(ASGIApp, app))(
+        _make_http_scope(path, method=method), receive, send
+    )
+
+    assert seen_request_id is not None
+    headers = Headers(raw=sent[0]["headers"])
+    assert headers["request-id"] == seen_request_id
+    if expects_openai_header:
+        assert headers["x-request-id"] == seen_request_id
+    else:
+        assert "x-request-id" not in headers
+
+
+@pytest.mark.asyncio
+async def test_unrelated_400_with_immediate_does_not_trigger_vision_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_store(
+        tmp_path, monkeypatch, harness="codex", session_id="sess-immediate", revision=5
+    )
+    services, release = _make_fake_services()
+    calls = 0
+
+    class FakeImmediateErrorHandler:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        async def create(
+            self, request_data: OpenAIResponsesRequest, *, request_id: str
+        ) -> JSONResponse:
+            nonlocal calls
+            calls += 1
+            raise InvalidRequestError("immediate action required")
+
+    monkeypatch.setattr(routes, "ResponsesHandler", FakeImmediateErrorHandler)
+    req_codex = OpenAIResponsesRequest(
+        model="gpt-5",
+        tools=[{"type": "function"}],
+        input=[{"type": "message", "role": "user", "content": "oi"}],
+    )
+    resp = await routes._create_responses_response(
+        services,
+        req_codex,
+        request_id="req_immediate",
+        request_headers={},
+        fcc_session_id="sess-immediate",
+    )
+    assert isinstance(resp, JSONResponse)
+    assert resp.status_code == 400
+    assert calls == 1
+    assert routes._VISION_REJECTION_RE.search("remediate this immediate failure") is None
+    release.assert_awaited_once()

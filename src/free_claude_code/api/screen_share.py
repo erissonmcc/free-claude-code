@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -27,8 +28,15 @@ JPEG_MAGIC = b"\xff\xd8"
 DEFAULT_STALE_TIMEOUT_MS = 35_000
 ALLOWED_HARNESSES = frozenset({"claude", "codex", "antigravity"})
 FCC_MAIN_AGENT_MARKER = "[fcc:main-agent]"
+_SESSION_PROXY_PATH_RE = re.compile(r"^/s/[^/]+(/v1(?:/.*)?)$")
 
 ScreenShareHarness = Literal["claude", "codex", "antigravity"]
+
+
+def normalize_session_proxy_path(path: str) -> str:
+    """Strip `/s/<session_id>` prefix from session-scoped `/v1/...` proxy paths."""
+    match = _SESSION_PROXY_PATH_RE.match(path)
+    return match.group(1) if match else path
 
 
 class InvalidScreenShareFrameError(ValueError):

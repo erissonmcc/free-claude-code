@@ -39,6 +39,7 @@ from .request_ids import (
 from .request_lifetime import ClientRequestLifetimeMiddleware
 from .request_outcomes import RequestOutcomeMiddleware
 from .routes import router
+from .screen_share import normalize_session_proxy_path
 from .screen_share import router as screen_share_router
 from .validation_log import summarize_request_validation_body
 
@@ -105,7 +106,9 @@ def create_app(services: ApiServices) -> FastAPI:
         return ordinary_application_error_response(
             exc,
             wire_api=(
-                "responses" if request.url.path == "/v1/responses" else "messages"
+                "responses"
+                if normalize_session_proxy_path(request.url.path) == "/v1/responses"
+                else "messages"
             ),
             request_id=get_request_id(request),
         )
@@ -133,7 +136,7 @@ def create_app(services: ApiServices) -> FastAPI:
                     type(exc).__name__,
                 )
             message = safe_exception_message(exc)
-            if request.url.path == "/v1/responses":
+            if normalize_session_proxy_path(request.url.path) == "/v1/responses":
                 content = openai_error_payload(message=message, error_type="api_error")
             else:
                 content = anthropic_error_payload(

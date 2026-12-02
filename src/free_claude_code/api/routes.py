@@ -60,7 +60,10 @@ from .screen_share import (
 
 router = APIRouter()
 
-_VISION_REJECTION_RE = re.compile(r"(?:image|vision|media|multimodal)", re.IGNORECASE)
+_VISION_REJECTION_RE = re.compile(
+    r"(?:\bimages?\b|\bvision\b|\bmultimodal\b|media_type|\bmedia\b)",
+    re.IGNORECASE,
+)
 
 
 def _is_vision_rejection_error(exc: ApplicationError) -> bool:
