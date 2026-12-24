@@ -97,6 +97,8 @@ def _schema_version(connection: sqlite3.Connection) -> int:
             expected.add("context_used_tokens")
         if version >= 7 and table == "code_runs":
             expected.add("consumed_tokens")
+        if version >= 12 and table == "code_runs":
+            expected.add("previous_native_turn_id")
         if version >= 9 and table == "token_usage_attempts":
             expected.update({"cache_prefix_key", "cache_prefix_tokens", "cache_observation_version"})
         if version >= 10 and table == "token_usage_attempts":

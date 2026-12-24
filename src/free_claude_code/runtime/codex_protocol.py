@@ -6,6 +6,9 @@ from dataclasses import dataclass, field
 
 from jsonschema import FormatChecker
 
+from free_claude_code.application.code_sessions.codex_tools import (
+    array_value, object_value, pretty, project_tool, string_value,
+)
 from free_claude_code.application.code_sessions.models import (
     CodeValidationError,
     HarnessEvent,
@@ -16,22 +19,6 @@ from free_claude_code.application.code_sessions.models import (
     RunStatus,
 )
 from free_claude_code.core.json_types import JsonObject, JsonValue
-
-
-def object_value(value: object) -> JsonObject:
-    return dict(value) if isinstance(value, dict) else {}
-
-
-def array_value(value: object) -> list[JsonValue]:
-    return list(value) if isinstance(value, list | tuple) else []
-
-
-def string_value(value: object) -> str:
-    return value if isinstance(value, str) else ""
-
-
-def pretty(value: object) -> str:
-    return json.dumps(value, ensure_ascii=False, indent=2)
 
 
 @dataclass(slots=True)
@@ -125,6 +112,46 @@ class CodexProtocol:
             )
         if not thread_id or not turn_id:
             return None
+        if method == "turn/plan/updated":
+            raw_plan = array_value(params.get("plan"))
+            steps: list[JsonObject] = []
+            for entry in raw_plan:
+                obj = object_value(entry)
+                step_title = string_value(obj.get("step")).strip()
+                if not step_title:
+                    continue
+                raw_status = string_value(obj.get("status")).strip()
+                status_val = {
+                    "inProgress": "in_progress",
+                    "in_progress": "in_progress",
+                    "completed": "completed",
+                    "done": "completed",
+                    "pending": "pending",
+                    "skipped": "skipped",
+                    "failed": "failed",
+                }.get(raw_status, "pending")
+                steps.append({"title": step_title, "status": status_val})
+            if not steps:
+                return None
+            payload: JsonObject = {"steps": steps}
+            explanation = string_value(params.get("explanation")).strip()
+            if explanation:
+                payload["explanation"] = explanation
+            return HarnessEvent(
+                self.generation,
+                thread_id,
+                "item",
+                turn_id=turn_id,
+                item=ItemUpdate(
+                    turn_id,
+                    f"plan:{turn_id}",
+                    "tool_call",
+                    title="update_plan",
+                    text=json.dumps(payload, ensure_ascii=False),
+                    raw=dict(params),
+                    complete=True,
+                ),
+            )
         if method in {
             "item/autoApprovalReview/started",
             "item/autoApprovalReview/completed",
@@ -264,7 +291,7 @@ class CodexProtocol:
     def _project(turn_id: str, item_id: str, item: _Item, complete: bool) -> ItemUpdate:
         raw = item.raw
         native_kind = string_value(raw.get("type"))
-        kind, text, title, detail = "tool", "", native_kind, ""
+        kind, text, title, detail = "tool_call", "", native_kind, ""
         if native_kind == "userMessage":
             kind = "user"
             text = "\n".join(
@@ -293,56 +320,8 @@ class CodexProtocol:
             if not any(content):
                 content = [value for _, value in sorted(item.reasoning.items())]
             text = "\n\n".join(value for value in [*summary, *content] if value)
-        elif native_kind == "commandExecution":
-            title = string_value(raw.get("command")) or "Command"
-            output = string_value(raw.get("aggregatedOutput")) or item.output
-            detail = "\n".join(
-                value
-                for value in [
-                    string_value(raw.get("cwd")),
-                    output,
-                    f"Exit code: {raw['exitCode']}"
-                    if raw.get("exitCode") is not None
-                    else "",
-                ]
-                if value
-            )
-        elif native_kind == "fileChange":
-            kind, title = "tool", "File changes"
-            changes = []
-            for value in array_value(raw.get("changes")):
-                change = object_value(value)
-                changes.append(
-                    "\n".join(
-                        [
-                            string_value(change.get("path")),
-                            string_value(change.get("diff")),
-                        ]
-                    )
-                )
-            detail = "\n\n".join(changes) or item.output
-        elif native_kind == "mcpToolCall":
-            title = ".".join(
-                value
-                for value in [
-                    string_value(raw.get("server")),
-                    string_value(raw.get("tool")),
-                ]
-                if value
-            )
-            detail = "\n\n".join(
-                value
-                for value in [
-                    pretty(raw.get("arguments")),
-                    pretty(raw.get("result")) if raw.get("result") is not None else "",
-                    pretty(raw.get("error")) if raw.get("error") else "",
-                    item.output,
-                ]
-                if value
-            )
         else:
-            title = native_kind or "Native item"
-            detail = pretty(raw)
+            title, text, detail = project_tool(raw, item.output)
         source: JsonObject = {
             "item": dict(raw),
             "stream": {
@@ -536,6 +515,8 @@ class NativePrompt:
                 raise CodeValidationError("Choose one of the offered decisions.")
             return {"decision": self.decisions[int(choice)]}
         if self.kind == "questions":
+            if answer.get("cancelled") is True or answer.get("approved") is False:
+                return {"answers": {}}
             values = object_value(answer.get("answers"))
             questions = [
                 object_value(value)

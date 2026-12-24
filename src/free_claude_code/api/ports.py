@@ -30,6 +30,10 @@ class AdminRuntimePort(Protocol):
 
     async def admin_values(self) -> ValueState: ...
 
+    async def codex_usage(self) -> JsonObject: ...
+
+    async def openai_usage_accounts(self) -> JsonObject: ...
+
     async def admin_status(self) -> JsonObject: ...
 
     async def token_usage(
@@ -106,8 +110,12 @@ class AdminRuntimePort(Protocol):
         self, provider_id: str
     ) -> ConnectedAccountStatus: ...
 
+    async def select_connected_account(
+        self, provider_id: str, account_id: str
+    ) -> ConnectedAccountStatus: ...
+
     async def disconnect_connected_account(
-        self, provider_id: str
+        self, provider_id: str, account_id: str | None = None
     ) -> ConnectedAccountStatus: ...
 
 

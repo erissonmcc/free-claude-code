@@ -1,6 +1,7 @@
 """FCC-owned coding conversation state and harness-neutral events."""
 
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -28,6 +29,7 @@ class CodeSession(Record):
     cwd: str
     model: str
     reasoning_effort: str | None = None
+    service_tier: str | None = None
     mode: CodeMode = "config"
     harness: Literal["codex", "claude"] = "codex"
     title: str = "New code session"
@@ -54,12 +56,16 @@ class CodeRun(Record):
     status: RunStatus = "preparing"
     submission_started: bool = False
     native_turn_id: str | None = None
+    previous_native_turn_id: str | None = None
     stop_requested: bool = False
     error: str | None = None
     error_details: JsonObject = Field(default_factory=dict)
     created_at: int = Field(default_factory=now_ms)
     finished_at: int | None = None
     consumed_tokens: int | None = None
+    # None identifies runs created before the effective-work clock existed.
+    active_work_ms: int | None = Field(default=None, ge=0)
+    active_work_started_at: int | None = Field(default=None, ge=0)
 
 
 class CodeItem(Record):
@@ -107,6 +113,7 @@ class CodeDetail:
     runs: tuple[CodeRun, ...] = ()
     active_prompt_ids: tuple[str, ...] = ()
     active_review_ids: tuple[str, ...] = ()
+    cli_running: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,6 +164,8 @@ class CodeCatalog:
 class CodePage:
     sessions: tuple[CodeSession, ...]
     next_cursor: tuple[int, str] | None = None
+    last_user_message_at: Mapping[str, int] = field(default_factory=dict)
+    active_run_statuses: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,6 +205,7 @@ class HarnessEvent:
         "notice",
         "context_usage",
         "run_usage",
+        "activity",
         "closed",
     ]
     turn_id: str | None = None

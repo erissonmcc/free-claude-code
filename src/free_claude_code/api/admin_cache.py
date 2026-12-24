@@ -29,6 +29,10 @@ class AdminNoStoreMiddleware:
                 message = dict(message)
                 raw_headers = list(message.get("headers", ()))
                 _set_no_store(MutableHeaders(raw=raw_headers))
+                if path.startswith("/admin/api/code/") and path != "/admin/api/code/events":
+                    # Local Android clients can retain idle sockets across app
+                    # backgrounding. Commands use fresh connections; SSE stays open.
+                    MutableHeaders(raw=raw_headers)["Connection"] = "close"
                 message["headers"] = raw_headers
             await send(message)
 

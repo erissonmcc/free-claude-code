@@ -3,13 +3,15 @@
 import asyncio
 import json
 import os
+import signal
 import shutil
 import sys
 from pathlib import Path
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import quote
 
 from free_claude_code.application.code_sessions.models import (
     CodeCatalog,
@@ -24,7 +26,7 @@ from free_claude_code.application.code_sessions.models import (
     ItemUpdate,
 )
 from free_claude_code.application.code_sessions.ports import EventSink, HarnessSelection
-from free_claude_code.application.model_catalog import CatalogModel, read_model_catalog
+from free_claude_code.application.model_catalog import CatalogModel, read_model_catalog, visible_model_catalog
 from free_claude_code.application.ports import RequestRuntimePort
 from free_claude_code.config.model_refs import split_provider_model_ref
 from free_claude_code.config.server_urls import local_proxy_root_url
@@ -33,6 +35,37 @@ from free_claude_code.harnesses.claude import build_claude_proxy_env
 
 
 _MESSAGE_ACK_TIMEOUT = 10.0
+
+
+def _terminate_sdk_process_group(process: Any) -> None:
+    """Stop the SDK worker and its Claude CLI subprocess together.
+
+    Each worker is launched in a separate process group. Without that, killing
+    only its Node.js parent leaves `claude.glibc` orphaned in Termux, which can
+    exhaust the device's available RAM/swap over repeated failed turns.
+    """
+    pid = getattr(process, "pid", None)
+    if isinstance(pid, int) and pid > 1:
+        try:
+            # Never signal our own/server process group. This is only safe for
+            # workers launched with start_new_session=True below.
+            if os.getpgid(pid) == pid:
+                os.killpg(pid, signal.SIGTERM)
+                return
+        except ProcessLookupError:
+            # The Node group leader may already have exited, while Claude CLI
+            # children are still alive in its original isolated group.
+            try:
+                os.killpg(pid, signal.SIGTERM)
+                return
+            except (ProcessLookupError, PermissionError):
+                pass
+        except PermissionError:
+            pass
+    if getattr(process, "returncode", None) is None:
+        terminate = getattr(process, "terminate", None)
+        if callable(terminate):
+            terminate()
 
 
 async def _response_lines(stream):
@@ -75,14 +108,41 @@ def _model_option(model: CatalogModel) -> CodeModel:
         display_name=model.display_name,
         provider_id=provider_id,
         model_name=model_name,
-        reasoning_efforts=("low", "medium", "high", "max")
+        reasoning_efforts=("instant", "low", "medium", "high", "max")
         if model.supports_reasoning is not False
-        else ("off",),
+        else ("instant", "off"),
         default_reasoning_effort="medium"
         if model.supports_reasoning is not False
         else "off",
         context_window_tokens=model.context_window_tokens,
     )
+
+
+def _pick_progress_summary_model(catalog_models: Sequence[Any], fallback_model: str) -> str:
+    override = os.environ.get("FCC_PROGRESS_SUMMARY_MODEL", "").strip()
+    if override:
+        return override
+    excluded = ("embed", "whisper", "guard", "detector", "translate", "clip", "orpheus", "audio", "search")
+
+    def wire_ref(entry: Any) -> str:
+        return entry.wire_slug if entry.supports_reasoning is False else entry.provider_model_ref
+
+    candidates = [
+        entry for entry in catalog_models
+        if not any(token in entry.provider_model_ref.lower() for token in excluded)
+    ]
+    tiers = (
+        lambda ref: "nemotron-3-ultra-550b-a55b" in ref,
+        lambda ref: "gemini" in ref and "flash" in ref,
+        lambda ref: ref.startswith("github_copilot/") and "flash" in ref,
+        lambda ref: "flash" in ref,
+        lambda ref: "nano" in ref or "haiku" in ref or "mini" in ref,
+    )
+    for matcher in tiers:
+        match = next((entry for entry in candidates if matcher(entry.provider_model_ref.lower())), None)
+        if match is not None:
+            return wire_ref(match)
+    return fallback_model
 
 
 def _sdk_permission_mode(mode: CodeMode) -> str:
@@ -105,8 +165,11 @@ class _ClaudeSelection:
     reasoning_effort: str | None
     mode: CodeMode
     configuration_key: str
+    service_tier: str | None = None
 
-    async def open(self, cwd: str, sink: EventSink) -> "ClaudeAgentConnection":
+    async def open(
+        self, cwd: str, sink: EventSink, *, session_id: str | None = None
+    ) -> "ClaudeAgentConnection":
         snapshot = await self.runtime.wait_for_catalog()
         model = next(
             (
@@ -118,11 +181,20 @@ class _ClaudeSelection:
         )
         if model is None:
             raise CodeValidationError("This model is no longer available. Choose another.")
+        clean_session = (
+            session_id.strip() if session_id and session_id.strip() else None
+        )
+        proxy_root_url = (
+            f"{self.proxy_root_url.rstrip('/')}/s/{quote(clean_session, safe='')}"
+            if clean_session is not None
+            else self.proxy_root_url
+        )
         env = build_claude_proxy_env(
-            proxy_root_url=self.proxy_root_url,
+            proxy_root_url=proxy_root_url,
             auth_token=self.auth_token,
             base_env=self.base_env,
         )
+        env.setdefault("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", "65")
         selected_model = (
             model.wire_slug
             if model.supports_reasoning is False
@@ -154,14 +226,23 @@ class ClaudeAgentHarnessFactory:
 
     def catalog(self) -> CodeCatalog:
         settings = self._runtime.current_settings()
-        catalog = read_model_catalog(self._runtime, settings)
+        catalog = visible_model_catalog(read_model_catalog(self._runtime, settings), settings)
+        default_model = (
+            settings.model
+            if any(item.provider_model_ref == settings.model for item in catalog.models)
+            else catalog.default_model_id
+        )
         return CodeCatalog(
-            settings.model,
+            default_model,
             tuple(_model_option(model) for model in catalog.models),
         )
 
     async def prepare(
-        self, model: str, reasoning_effort: str | None, mode: CodeMode
+        self,
+        model: str,
+        reasoning_effort: str | None,
+        mode: CodeMode,
+        service_tier: str | None = None,
     ) -> _ClaudeSelection:
         binary = self._binary or shutil.which("claude")
         if binary is None:
@@ -189,6 +270,7 @@ class ClaudeAgentHarnessFactory:
             reasoning_effort=reasoning_effort or option.default_reasoning_effort,
             mode=mode,
             configuration_key=f"{model}:{reasoning_effort}:{mode}",
+            service_tier="priority" if service_tier in {"fast", "priority"} else None,
         )
 
     async def open_history(self, cwd: str, sink: EventSink) -> "ClaudeAgentConnection":
@@ -214,6 +296,8 @@ class ClaudeAgentConnection:
         self._process: asyncio.subprocess.Process | None = None
         self._turn_id: str | None = None
         self._reader: asyncio.Task[None] | None = None
+        self._stderr_reader: asyncio.Task[None] | None = None
+        self._stderr_bytes = 0
         self._message_acks: dict[str, asyncio.Future[bool]] = {}
         self._permission_tasks: set[asyncio.Task[None]] = set()
         self._permissions: dict[str | int, asyncio.Future[JsonObject]] = {}
@@ -239,6 +323,7 @@ class ClaudeAgentConnection:
         process = await asyncio.create_subprocess_exec(
             shutil.which("node") or "node", worker, cwd=self._cwd, env=self._env,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
         )
         try:
             output, error = await asyncio.wait_for(process.communicate(json.dumps({
@@ -254,9 +339,8 @@ class ClaudeAgentConnection:
                 return None
             return NativeThread(str(uuid.UUID(result["sessionId"])), permission_defaults={})
         finally:
-            if process.returncode is None:
-                process.kill()
-                await process.wait()
+            _terminate_sdk_process_group(process)
+            await process.wait()
 
     async def read_thread(self, thread_id: str) -> NativeThread:
         return NativeThread(thread_id)
@@ -282,13 +366,30 @@ class ClaudeAgentConnection:
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
         )
         prompt, fast = _fast_prompt(text)
+        summary_model = self._model
+        try:
+            snapshot = await self._selection.runtime.wait_for_catalog()
+            catalog_models = read_model_catalog(snapshot, snapshot.settings).models
+            summary_model = _pick_progress_summary_model(catalog_models, self._model)
+        except Exception:
+            summary_model = self._model
+        from free_claude_code.runtime.global_memory import (
+            build_global_digest,
+            schedule_conversation_digest,
+        )
+
+        global_memory_digest = build_global_digest()
+        if prompt:
+            schedule_conversation_digest(self.thread_id, [{"role": "user", "content": prompt}])
         request = {
             "cwd": self._cwd,
             "fast": fast,
             "model": self._model,
-            "effort": self._selection.reasoning_effort if self._selection.reasoning_effort != "off" else None,
+            "summaryModel": summary_model,
+            "effort": self._selection.reasoning_effort if self._selection.reasoning_effort not in {"off", "instant"} else None,
             "permissionMode": _sdk_permission_mode(self._selection.mode),
             "env": {key: value for key, value in self._env.items() if key != "FCC_GOOGLE_SHELL_CREDENTIALS"},
             "python": sys.executable,
@@ -296,6 +397,7 @@ class ClaudeAgentConnection:
             "sessionId": self.thread_id,
             "resume": not self._new_thread,
             "prompt": prompt,
+            "globalMemoryDigest": global_memory_digest,
         }
         assert self._process.stdin is not None
         self._process.stdin.write((json.dumps(request, ensure_ascii=False) + "\n").encode())
@@ -310,8 +412,54 @@ class ClaudeAgentConnection:
                 status="running",
             )
         )
+        # A child with an unread stderr=PIPE can block forever once the OS
+        # pipe fills. Consume it without recording prompts, credentials or
+        # arbitrary SDK output in the application log.
+        self._stderr_reader = asyncio.create_task(self._drain_worker_stderr(self._process.stderr))
         self._reader = asyncio.create_task(self._read_response(self._turn_id))
         return self._turn_id
+
+    async def _drain_worker_stderr(self, stream: asyncio.StreamReader | None) -> None:
+        if stream is None:
+            return
+        while chunk := await stream.read(16 * 1024):
+            self._stderr_bytes += len(chunk)
+
+    async def apply_live_settings(
+        self, *, model: str | None = None, mode: CodeMode | None = None
+    ) -> None:
+        process = self._process
+        if (
+            self._closing
+            or process is None
+            or process.returncode is not None
+            or process.stdin is None
+            or process.stdin.is_closing()
+        ):
+            return
+        payload: dict[str, Any] = {"type": "update_settings"}
+        if mode is not None:
+            payload["permissionMode"] = _sdk_permission_mode(mode)
+        if model is not None:
+            snapshot = await self._selection.runtime.wait_for_catalog()
+            entry = next(
+                (
+                    item
+                    for item in read_model_catalog(snapshot, snapshot.settings).models
+                    if item.provider_model_ref == model
+                ),
+                None,
+            )
+            if entry is not None:
+                payload["model"] = (
+                    entry.wire_slug
+                    if entry.supports_reasoning is False
+                    else entry.provider_model_ref
+                )
+        if len(payload) == 1:
+            return
+        process.stdin.write((json.dumps(payload, ensure_ascii=False) + "\n").encode())
+        await process.stdin.drain()
 
     async def send_message(self, operation_id: str, text: str) -> None:
         process = self._process
@@ -347,6 +495,7 @@ class ClaudeAgentConnection:
 
     async def _read_response(self, turn_id: str) -> None:
         terminal_message: dict[str, Any] | None = None
+        pending_browser_tools: dict[str, tuple[str, str, dict[str, Any]]] = {}
         try:
             process = self._process
             assert process is not None and process.stdout is not None
@@ -357,6 +506,17 @@ class ClaudeAgentConnection:
                     future = self._message_acks.get(operation_id) if isinstance(operation_id, str) else None
                     if future is not None and not future.done():
                         future.set_result(True)
+                elif message.get("type") == "sdk_progress":
+                    summary = message.get("summary")
+                    if isinstance(summary, str) and summary.strip():
+                        phase = message.get("phase")
+                        if phase in {"tool", "thinking", "summary"}:
+                            await self._sink(HarnessEvent(
+                                generation=self.generation, thread_id=self.thread_id,
+                                kind="activity", turn_id=turn_id, message=summary,
+                                raw={"phase": phase, "source": "sdk",
+                                     "heartbeat": message.get("heartbeat") is True},
+                            ))
                 elif message.get("type") == "usage":
                     tokens = message.get("tokens")
                     if isinstance(tokens, int) and not isinstance(tokens, bool) and tokens >= 0:
@@ -367,29 +527,98 @@ class ClaudeAgentConnection:
                         text=message.get("text", ""), complete=message.get("complete", True))
                 elif message.get("type") == "tool_call":
                     data = message.get("input", {})
-                    await self._emit_item(turn_id, "tool_call", item_id=message.get("id"),
-                        title=message.get("name", "tool"), text=json.dumps(data, ensure_ascii=False), raw={"input": data}, complete=True)
+                    tool_name = str(message.get("name", "tool"))
+                    tool_id = message.get("id")
+                    serialized = json.dumps(data, ensure_ascii=False)
+                    raw_payload = {"input": data}
+                    is_live_surface = (
+                        tool_name.startswith("mcp__playwright__")
+                        or tool_name.startswith("browser_")
+                        or tool_name.startswith("mcp__linux-desktop__")
+                        or tool_name.startswith("mcp__linux_desktop__")
+                        or tool_name.startswith("desktop_")
+                    )
+                    if is_live_surface and isinstance(tool_id, str) and tool_id:
+                        pending_browser_tools[tool_id] = (tool_name, serialized, raw_payload)
+                        await self._emit_item(turn_id, "tool_call", item_id=tool_id,
+                            title=tool_name, text=serialized, raw=raw_payload, complete=False)
+                    else:
+                        await self._emit_item(turn_id, "tool_call", item_id=tool_id,
+                            title=tool_name, text=serialized, raw=raw_payload, complete=True)
                 elif message.get("type") == "tool_result":
                     result = message.get("content", "")
+                    result_raw = {"is_error": message.get("error", False)}
                     if isinstance(result, list):
+                        if any(isinstance(block, dict) and block.get("type") == "image" for block in result):
+                            result_raw["has_image"] = True
                         result = [
                             {"type": "image"} if isinstance(block, dict) and block.get("type") == "image" else block
                             for block in result
                         ]
                     tool_id = message.get("id")
+                    if isinstance(tool_id, str) and tool_id in pending_browser_tools:
+                        b_name, b_text, b_raw = pending_browser_tools.pop(tool_id)
+                        await self._emit_item(turn_id, "tool_call", item_id=tool_id,
+                            title=b_name, text=b_text, raw=b_raw, complete=True)
                     await self._emit_item(turn_id, "tool_result", item_id=f"result:{tool_id}" if tool_id else None,
                         text=result if isinstance(result, str) else json.dumps(result, ensure_ascii=False),
-                        raw={"is_error": message.get("error", False)}, complete=True)
+                        raw=result_raw, complete=True)
                 elif message.get("type") == "permission":
                     task = asyncio.create_task(self._emit_permission(turn_id, message))
                     self._permission_tasks.add(task)
                     task.add_done_callback(self._permission_done)
                 elif message.get("type") == "result":
                     terminal_message = message
+                    break
                 elif message.get("type") == "error":
                     terminal_message = message
+                    break
+            for open_id, (b_name, b_text, b_raw) in list(pending_browser_tools.items()):
+                await self._emit_item(turn_id, "tool_call", item_id=open_id,
+                    title=b_name, text=b_text, raw=b_raw, complete=True)
+            pending_browser_tools.clear()
             self._fail_message_acks()
-            await process.wait()
+            stdin = getattr(process, "stdin", None)
+            if stdin is not None:
+                try:
+                    stdin.close()
+                except Exception:
+                    pass
+            succeeded = bool(
+                terminal_message
+                and terminal_message.get("type") == "result"
+                and terminal_message.get("subtype") == "success"
+            )
+            try:
+                await asyncio.wait_for(process.wait(), timeout=2.0)
+            except TimeoutError:
+                if succeeded:
+                    try:
+                        process.terminate()
+                    except ProcessLookupError:
+                        pass
+                else:
+                    _terminate_sdk_process_group(process)
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=2.0)
+                except TimeoutError:
+                    pass
+            if not succeeded:
+                # The CLI may outlive the Node SDK bridge after a failed turn.
+                # Reap any descendants remaining in its isolated process group.
+                _terminate_sdk_process_group(process)
+            if self._stderr_reader is not None:
+                try:
+                    await asyncio.wait_for(asyncio.shield(self._stderr_reader), timeout=0.5)
+                except TimeoutError:
+                    self._stderr_reader.cancel()
+                    await asyncio.gather(self._stderr_reader, return_exceptions=True)
+            transport = getattr(process, "_transport", None)
+            if transport is not None and getattr(process, "returncode", None) is not None:
+                try:
+                    transport.close()
+                except Exception:
+                    pass
             if terminal_message and terminal_message.get("type") == "result":
                 await self._sink(
                     HarnessEvent(
@@ -410,13 +639,14 @@ class ClaudeAgentConnection:
             else:
                 await self._sink(HarnessEvent(generation=self.generation, thread_id=self.thread_id,
                     kind="turn_completed", turn_id=turn_id, status="failed",
-                    message="Claude Agent SDK worker exited before completing the turn."))
+                    message=("Claude Agent SDK worker exited before completing the turn "
+                             f"(exit code {getattr(process, 'returncode', None)}).")))
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             process = self._process
-            if process is not None and process.returncode is None:
-                process.terminate()
+            if process is not None and getattr(process, "returncode", None) is None:
+                _terminate_sdk_process_group(process)
                 await process.wait()
             await self._sink(
                 HarnessEvent(
@@ -531,7 +761,7 @@ class ClaudeAgentConnection:
 
     async def interrupt(self, turn_id: str) -> None:
         if self._process is not None and self._turn_id == turn_id:
-            self._process.terminate()
+            _terminate_sdk_process_group(self._process)
 
     async def delete_thread(self, thread_id: str) -> None:
         # Claude's public Agent SDK does not expose deleting one native transcript.
@@ -548,7 +778,14 @@ class ClaudeAgentConnection:
             reader.cancel()
             await asyncio.gather(reader, return_exceptions=True)
         if self._process is not None:
-            if self._process.returncode is None:
-                self._process.terminate()
-            await self._process.wait()
+            if getattr(self._process, "returncode", None) is None:
+                _terminate_sdk_process_group(self._process)
+                try:
+                    await asyncio.wait_for(self._process.wait(), timeout=2.0)
+                except TimeoutError:
+                    pass
             self._process = None
+        if self._stderr_reader is not None:
+            self._stderr_reader.cancel()
+            await asyncio.gather(self._stderr_reader, return_exceptions=True)
+            self._stderr_reader = None

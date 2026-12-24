@@ -89,7 +89,7 @@ async def test_display_provider_name_uses_catalog_context_window():
         raise AssertionError("pinned history must fail before any summary call")
 
     runtime = RequestContextRuntime(
-        Settings(context_response_reserve_tokens=10),
+        Settings(context_management_enabled=True, context_response_reserve_tokens=10),
         resolver,
         request_id="display-provider",
         request_headers={},
@@ -121,7 +121,7 @@ async def test_display_provider_compacts_and_records_real_savings(monkeypatch):
         return ProviderModelInfo(model_id=model, context_window_tokens=510)
 
     runtime = RequestContextRuntime(
-        Settings(context_min_recent_messages=1, context_response_reserve_tokens=10),
+        Settings(context_management_enabled=True, context_min_recent_messages=1, context_response_reserve_tokens=10),
         resolver, request_id="display-provider-summary", request_headers={},
         model_info_lookup=lookup, checkpoint_store=InMemoryCheckpointStore(),
     )
@@ -154,6 +154,58 @@ async def test_display_provider_compacts_and_records_real_savings(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_next_fcc_request_fits_after_progressive_compaction(monkeypatch):
+    from free_claude_code.application.context_manager import StructuredSummary
+
+    async def resolver(_provider):
+        raise AssertionError("use the stub summary without provider I/O")
+
+    runtime = RequestContextRuntime(
+        Settings(
+            context_management_enabled=True,
+            context_max_input_tokens=250,
+            context_min_recent_messages=4,
+            context_response_reserve_tokens=10,
+        ),
+        resolver,
+        request_id="progressive-compaction-next-request",
+        request_headers={},
+        model_info_lookup=lambda *_args: None,
+        checkpoint_store=InMemoryCheckpointStore(),
+    )
+    summary_calls = []
+
+    async def summarize(provider, model, groups, target_tokens):
+        summary_calls.append(groups)
+        return StructuredSummary(current_task="keep current task")
+
+    monkeypatch.setattr(runtime, "_summarize", summarize)
+    body = {
+        "model": "model-a",
+        "messages": [
+            {"role": "user", "content": f"history {index} " * 40}
+            for index in range(5)
+        ],
+    }
+
+    compacted = await runtime.prepare("chat", body, "test")
+    next_request = await runtime.prepare(
+        "chat",
+        {
+            **compacted,
+            "messages": [
+                *compacted["messages"],
+                {"role": "user", "content": "continue after compaction"},
+            ],
+        },
+        "test",
+    )
+
+    assert len(summary_calls) == 2
+    assert next_request["messages"][-1]["content"] == "continue after compaction"
+
+
+@pytest.mark.asyncio
 async def test_large_responses_history_is_summarized_in_bounded_batches(monkeypatch):
     from free_claude_code.application.context_manager import StructuredSummary
     from free_claude_code.application.model_metadata import ProviderModelInfo
@@ -163,6 +215,7 @@ async def test_large_responses_history_is_summarized_in_bounded_batches(monkeypa
 
     runtime = RequestContextRuntime(
         Settings(
+            context_management_enabled=True,
             context_max_input_tokens=1000,
             context_min_recent_messages=1,
             context_response_reserve_tokens=100,
@@ -212,7 +265,7 @@ async def test_runtime_leaves_short_outbound_payload_unchanged():
 
     original = {"model": "model-a", "messages": [{"role": "user", "content": "hi"}]}
     runtime = RequestContextRuntime(
-        Settings(context_max_input_tokens=1000),
+        Settings(context_management_enabled=True, context_max_input_tokens=1000),
         resolver,
         request_id="req-short",
         request_headers={},
@@ -230,7 +283,7 @@ async def test_runtime_rejects_over_budget_pinned_history_before_provider_io():
         raise AssertionError("provider must not be called when no safe group can be removed")
 
     runtime = RequestContextRuntime(
-        Settings(context_max_input_tokens=1, context_min_recent_messages=1),
+        Settings(context_management_enabled=True, context_max_input_tokens=1, context_min_recent_messages=1),
         resolver,
         request_id="req-over-budget",
         request_headers={},
@@ -251,7 +304,7 @@ async def test_runtime_budget_counts_stable_instructions_and_tool_schemas():
         raise AssertionError("provider must not be called")
 
     runtime = RequestContextRuntime(
-        Settings(context_max_input_tokens=1, context_min_recent_messages=1),
+        Settings(context_management_enabled=True, context_max_input_tokens=1, context_min_recent_messages=1),
         resolver,
         request_id="req-large-prefix",
         request_headers={},
@@ -292,6 +345,7 @@ async def test_summary_call_uses_bypass_and_keeps_recent_turn():
         return SummaryProvider()
 
     settings = Settings(
+            context_management_enabled=True,
         context_max_input_tokens=300,
         context_min_recent_messages=1,
         context_response_reserve_tokens=10,
@@ -344,7 +398,7 @@ async def test_runtime_bounds_large_tool_result_even_without_model_window_metada
         raise AssertionError("a safe tool result bound does not need a summary call")
 
     runtime = RequestContextRuntime(
-        Settings(context_max_tool_result_tokens=20),
+        Settings(context_management_enabled=True, context_max_tool_result_tokens=20),
         resolver,
         request_id="req-large-tool",
         request_headers={"authorization": "Bearer large-tool-test"},
@@ -377,6 +431,7 @@ async def test_large_tool_transaction_fits_a_bounded_summary_batch(monkeypatch):
 
     runtime = RequestContextRuntime(
         Settings(
+            context_management_enabled=True,
             context_max_input_tokens=100,
             context_max_tool_result_tokens=1000,
             context_min_recent_messages=1,
@@ -420,7 +475,7 @@ def test_growth_budget_limits_cross_turn_growth_but_not_same_request_retry():
 
     growth_estimates = {}
     runtime = RequestContextRuntime(
-        Settings(context_growth_limit_percent=25),
+        Settings(context_management_enabled=True, context_growth_limit_percent=25),
         resolver,
         request_id="turn-next",
         request_headers={"x-fcc-session-id": "growth-test"},
@@ -436,7 +491,7 @@ def test_growth_budget_limits_cross_turn_growth_but_not_same_request_retry():
     assert prior == 200
 
     same_turn = RequestContextRuntime(
-        Settings(context_growth_limit_percent=25),
+        Settings(context_management_enabled=True, context_growth_limit_percent=25),
         resolver,
         request_id="turn-previous",
         request_headers={"x-fcc-session-id": "growth-test"},
@@ -454,7 +509,7 @@ def test_session_growth_identity_is_scoped_by_authentication():
 
     def scope(authorization):
         return RequestContextRuntime(
-            Settings(),
+            Settings(context_management_enabled=True),
             resolver,
             request_id="request",
             request_headers={
@@ -465,3 +520,63 @@ def test_session_growth_identity_is_scoped_by_authentication():
         )._session_key({})
 
     assert scope("Bearer user-a") != scope("Bearer user-b")
+
+
+@pytest.mark.asyncio
+async def test_slow_summary_uses_local_fallback_within_one_deadline(monkeypatch):
+    import asyncio
+    from free_claude_code.application import context_runtime
+
+    monkeypatch.setattr(context_runtime, "_SUMMARY_TIMEOUT_SECONDS", 0.02, raising=False)
+
+    async def resolver(_):
+        raise AssertionError("the stub replaces the provider call")
+
+    runtime = RequestContextRuntime(
+        Settings(context_management_enabled=True, context_max_input_tokens=800, context_min_recent_messages=1),
+        resolver, request_id="req-slow-summary", request_headers={},
+        model_info_lookup=lambda *_: None, checkpoint_store=InMemoryCheckpointStore(),
+    )
+
+    async def slow_summary(*_):
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr(runtime, "_summarize", slow_summary)
+    current = {"role": "user", "content": "continue the current conversation"}
+    body = {"model": "model-a", "messages": [
+        {"role": "user", "content": "recover this marker " * 600}, current,
+    ]}
+    prepared = await asyncio.wait_for(runtime.prepare("chat", body, "test"), timeout=1)
+    assert prepared["messages"][-1] == current
+    assert "recover this marker" in str(prepared["messages"][:-1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("protocol", "history_key"), [("responses", "input"), ("messages", "messages")])
+async def test_default_gateway_does_not_compact_native_agent_history(protocol, history_key, monkeypatch):
+    from free_claude_code.application.context_manager import ContextCompactor
+
+    async def unexpected_compaction(*_args, **_kwargs):
+        raise AssertionError("native agents own compaction")
+
+    monkeypatch.setattr(ContextCompactor, "compact", unexpected_compaction)
+
+    async def resolver(_):
+        raise AssertionError("native agents own compaction")
+
+    runtime = RequestContextRuntime(
+        Settings(context_max_input_tokens=100, context_max_tool_result_tokens=10),
+        resolver,
+        request_id="native-agent-history",
+        request_headers={},
+        model_info_lookup=lambda *_: None,
+    )
+    body = {
+        "model": "native-agent",
+        history_key: [
+            {"role": "user", "content": "Earlier context " * 500},
+            {"role": "assistant", "content": "Earlier response " * 500},
+            {"role": "user", "content": "Continue."},
+        ],
+    }
+    assert await runtime.prepare(protocol, body, "OpenAI") == body

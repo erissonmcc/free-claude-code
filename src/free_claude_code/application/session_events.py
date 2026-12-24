@@ -1,6 +1,7 @@
 """Bounded in-process fan-out for observable session state changes."""
 
 import asyncio
+from collections import deque
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 
@@ -23,6 +24,7 @@ class EventOverflowError(Exception):
 
 
 _DEFAULT_QUEUE_SIZE = 128
+_DEFAULT_HISTORY_SIZE = 512
 
 
 class _Closed:
@@ -58,15 +60,30 @@ class EventSubscription:
     def __aiter__(self) -> AsyncIterator[PublishedEvent]:
         return self._events()
 
+    async def next_event(self, timeout: float | None = None) -> PublishedEvent | None:
+        try:
+            if timeout is None:
+                item = await self._queue.get()
+            else:
+                item = await asyncio.wait_for(self._queue.get(), timeout=timeout)
+        except TimeoutError:
+            return None
+        if item is _CLOSED:
+            raise StopAsyncIteration
+        if isinstance(item, _Overflow):
+            raise EventOverflowError(item.cursor)
+        if isinstance(item, PublishedEvent):
+            return item
+        return None
+
     async def _events(self) -> AsyncIterator[PublishedEvent]:
         while True:
-            item = await self._queue.get()
-            if item is _CLOSED:
+            try:
+                event = await self.next_event()
+            except StopAsyncIteration:
                 return
-            if isinstance(item, _Overflow):
-                raise EventOverflowError(item.cursor)
-            if isinstance(item, PublishedEvent):
-                yield item
+            if event is not None:
+                yield event
 
     async def aclose(self) -> None:
         if self._closed:
@@ -87,11 +104,17 @@ class EventSubscription:
 class EventPublisher:
     """Publish without allowing one observer to backpressure session work."""
 
-    def __init__(self, *, queue_size: int = _DEFAULT_QUEUE_SIZE) -> None:
+    def __init__(
+        self,
+        *,
+        queue_size: int = _DEFAULT_QUEUE_SIZE,
+        history_size: int = _DEFAULT_HISTORY_SIZE,
+    ) -> None:
         if queue_size <= 0:
             raise ValueError("session event queue size must be positive.")
         self._queue_size = queue_size
         self._sequence = 0
+        self._history: deque[PublishedEvent] = deque(maxlen=max(1, history_size))
         self._subscriptions: set[EventSubscription] = set()
         self._closed = False
 
@@ -110,10 +133,50 @@ class EventPublisher:
         self._subscriptions.add(subscription)
         return subscription
 
+    def subscribe_from(
+        self, last_event_id: int | None
+    ) -> tuple[EventSubscription, tuple[PublishedEvent, ...], bool]:
+        """Subscribe and return missed durable events after last_event_id.
+
+        Returns (subscription, replayed_events, resync_needed).
+        """
+        subscription = self.subscribe()
+        if last_event_id is None or last_event_id <= 0:
+            return subscription, (), False
+        if last_event_id > self._sequence:
+            # Cursor is ahead of current process sequence (server restarted).
+            return subscription, (), True
+        if last_event_id == self._sequence:
+            return subscription, (), False
+        if not self._history or self._history[0].id > last_event_id + 1:
+            return subscription, (), True
+        replayed = tuple(
+            item for item in self._history if item.id > last_event_id
+        )
+        return subscription, replayed, False
+
     def publish(self, event: str, data: JsonObject) -> PublishedEvent:
         if self._closed:
             raise RuntimeError("session event publisher is closed.")
         self._sequence += 1
+        published = PublishedEvent(event=event, id=self._sequence, data={**data})
+        self._history.append(published)
+        for subscription in tuple(self._subscriptions):
+            try:
+                subscription._queue.put_nowait(published)
+            except asyncio.QueueFull:
+                self._subscriptions.discard(subscription)
+                subscription.signal(_Overflow(self._sequence))
+        return published
+
+    def publish_transient(self, event: str, data: JsonObject) -> PublishedEvent:
+        """Push a live-only status without advancing the durable state cursor.
+
+        A spinner/status update is not a persisted transcript change. Clients
+        reconnect from the same cursor and receive the authoritative snapshot.
+        """
+        if self._closed:
+            raise RuntimeError("session event publisher is closed.")
         published = PublishedEvent(event=event, id=self._sequence, data={**data})
         for subscription in tuple(self._subscriptions):
             try:

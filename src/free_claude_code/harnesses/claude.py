@@ -1,10 +1,12 @@
 """Shared Claude Code environment policy for FCC client surfaces."""
 
 from collections.abc import Mapping
+from pathlib import Path
+from urllib.parse import urlsplit
 
 from free_claude_code.harnesses.environment import client_environment
 
-CLAUDE_CODE_AUTO_COMPACT_WINDOW = "190000"
+CLAUDE_CODE_AUTO_COMPACT_WINDOW = "450000"
 CLAUDE_BINARY_NAME = "claude"
 
 
@@ -33,6 +35,14 @@ def build_claude_proxy_env(
     """Return the canonical environment for Claude Code proxy sessions."""
 
     # Claude's aggregate traffic flag also suppresses gateway model discovery.
+    values = claude_proxy_values(proxy_root_url, auth_token)
+    if urlsplit(proxy_root_url).hostname in ("localhost", "127.0.0.1", "::1"):
+        try:
+            local_key = (Path.home()/".fcc/local-video-client-key").read_text().strip()
+        except OSError:
+            local_key = ""
+        if local_key:
+            values["ANTHROPIC_CUSTOM_HEADERS"] = "X-FCC-Local-Video: " + local_key
     return client_environment(
         base_env,
         proxy_root_url=proxy_root_url,
@@ -41,5 +51,5 @@ def build_claude_proxy_env(
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
             "CLAUDE_CODE_USE_VERTEX",
         ),
-        updates=claude_proxy_values(proxy_root_url, auth_token),
+        updates=values,
     )

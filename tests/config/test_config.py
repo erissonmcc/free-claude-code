@@ -145,8 +145,8 @@ def test_context_management_settings_have_safe_defaults_and_process_aliases() ->
     assert defaults.context_management_enabled is True
     assert defaults.context_max_input_tokens is None
     assert defaults.context_response_reserve_tokens == 8192
-    assert defaults.context_min_recent_messages == 6
-    assert defaults.context_max_tool_result_tokens == 20000
+    assert defaults.context_min_recent_messages == 4
+    assert defaults.context_max_tool_result_tokens == 8000
     assert defaults.context_summary_target_tokens == 2048
     assert defaults.context_max_compaction_passes == 3
     assert defaults.context_growth_limit_percent == 25

@@ -6,6 +6,7 @@ from io import StringIO
 from typing import NamedTuple
 
 from free_claude_code.core.json_types import JsonValue
+from free_claude_code.core.image_payloads import redact_inline_images
 from free_claude_code.core.token_estimation import estimate_text_tokens
 
 from .models import OpenAIResponsesRequest
@@ -52,11 +53,12 @@ def estimate_responses_input_tokens(request: OpenAIResponsesRequest) -> int:
     for value in values:
         if value is None:
             continue
-        if isinstance(value, str):
-            text = value[:_MAX_ESTIMATE_CHARS_PER_FIELD]
+        safe_value, visual_tokens = redact_inline_images(value)
+        if isinstance(safe_value, str):
+            text = safe_value[:_MAX_ESTIMATE_CHARS_PER_FIELD]
         else:
-            text = _bounded_json_text(value, limit=_MAX_ESTIMATE_CHARS_PER_FIELD)
-        total += estimate_text_tokens(text)
+            text = _bounded_json_text(safe_value, limit=_MAX_ESTIMATE_CHARS_PER_FIELD)
+        total += estimate_text_tokens(text) + visual_tokens
     return total
 
 

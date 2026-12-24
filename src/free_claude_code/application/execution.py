@@ -286,23 +286,30 @@ class ProviderExecutor:
     ) -> AsyncIterator[str]:
         """Execute one native OpenAI Responses request."""
 
-        primary_request = routed.request.model_copy(deep=True)
-        input_tokens = self._responses_token_counter(routed.request)
+        has_fallbacks = bool(routed.resolved.fallbacks)
+        cached_input_tokens: int | None = None
 
         async def open_candidate(
             index: int,
             target: ProviderModelTarget,
             continuation: ContinuationSeed | None,
         ) -> AsyncIterator[str]:
+            nonlocal cached_input_tokens
             provider = await self._provider_resolver(target.provider_id)
             request = (
-                primary_request
-                if index == 0
+                routed.request
+                if index == 0 and not has_fallbacks and routed.request.model == target.provider_model
                 else routed.request.model_copy(
                     update={"model": target.provider_model},
                     deep=True,
                 )
             )
+            if target.provider_id == "openai":
+                input_tokens = 0
+            else:
+                if cached_input_tokens is None:
+                    cached_input_tokens = self._responses_token_counter(routed.request)
+                input_tokens = cached_input_tokens
             return provider.stream_responses(
                 request,
                 input_tokens=input_tokens,

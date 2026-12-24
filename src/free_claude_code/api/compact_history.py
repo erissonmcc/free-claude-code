@@ -9,7 +9,7 @@ from typing import Any
 
 _MARKER = re.compile(r"\[\[FCC_COMPACT_HISTORY_V1:([A-Za-z0-9_=-]+)\]\]")
 _MAX_PAYLOAD_BYTES = 1_000_000
-_MAX_ENTRIES = 15
+_MAX_ENTRIES = 16
 
 
 def _decode_snapshot(encoded: str) -> list[dict[str, str]]:

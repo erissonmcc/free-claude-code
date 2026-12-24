@@ -12,6 +12,7 @@ from free_claude_code.providers import credential_validation as validation
 # Minimal published response shapes, independent of the implementation registry.
 CASES = [
     ("anthropic", "https://api.anthropic.com/v1/models?limit=1", {"data": []}, 401),
+    ("openai_api", "https://api.openai.com/v1/models", {"data": []}, 401),
     (
         "open_router",
         "https://openrouter.ai/api/v1/key",
@@ -182,7 +183,7 @@ async def test_documented_probe_acceptance_and_rejection(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", [400, 402, 403, 404, 429, 500, 503])
-@pytest.mark.parametrize("provider_id", ["groq", "xkiro", "anthropic"])
+@pytest.mark.parametrize("provider_id", ["groq", "xkiro", "anthropic", "openai_api"])
 async def test_ambiguous_errors_warn_without_retry(
     monkeypatch, status, caplog, provider_id
 ):
@@ -203,7 +204,7 @@ async def test_ambiguous_errors_warn_without_retry(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", [200, 401, 302])
-@pytest.mark.parametrize("provider_id", ["groq", "xkiro", "anthropic"])
+@pytest.mark.parametrize("provider_id", ["groq", "xkiro", "anthropic", "openai_api"])
 async def test_non_api_responses_do_not_verify_or_reject(
     monkeypatch, status, provider_id
 ):
@@ -230,7 +231,8 @@ async def test_unsupported_shared_credentials_never_send_http(monkeypatch):
     supported = {PROVIDER_CATALOG[row[0]].credential_env for row in CASES}
     all_keys = {d.credential_env for d in PROVIDER_CATALOG.values() if d.credential_env}
     keys = tuple(all_keys - supported)
-    assert "OPENAI_API_KEY" in keys
+    assert "AZURE_OPENAI_API_KEY" in keys
+    assert "OPENAI_API_KEY" not in keys
     result = await validation.check_credentials(
         Settings.model_construct(), (*keys, "OPENCODE_API_KEY", "MODEL")
     )

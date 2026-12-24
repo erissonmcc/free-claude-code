@@ -172,7 +172,7 @@ class FakeHarness:
             ),
         )
 
-    async def prepare(self, model, reasoning_effort, mode):
+    async def prepare(self, model, reasoning_effort, mode, service_tier=None):
         if model not in self.configurations:
             raise CodeValidationError("This model is unavailable.")
         if reasoning_effort is not None and reasoning_effort not in self.efforts:
@@ -184,6 +184,7 @@ class FakeHarness:
             dict(self.configurations),
             reasoning_effort or self.default_effort,
             mode,
+            service_tier,
         )
 
     async def open_history(self, cwd: str, sink: EventSink):
@@ -203,8 +204,9 @@ class FakeSelection:
     catalog: dict[str, str]
     reasoning_effort: str | None
     mode: CodeMode
+    service_tier: str | None = None
 
-    async def open(self, cwd: str, sink: EventSink):
+    async def open(self, cwd: str, sink: EventSink, *, session_id: str | None = None):
         connection = FakeConnection(self.harness, sink, self.catalog)
         self.harness.connections.append(connection)
         return connection

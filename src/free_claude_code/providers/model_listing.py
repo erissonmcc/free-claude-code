@@ -415,7 +415,7 @@ _INPUT_MODALITY_BY_VALUE = {modality.value: modality for modality in ModelInputM
 
 
 def optional_input_modalities(
-    value: object,
+    value: object, *, allow_audio: bool = False,
 ) -> frozenset[ModelInputModality] | None:
     """Normalize a provider's optional input-modality string sequence."""
     values = _optional_string_sequence(value)
@@ -424,7 +424,7 @@ def optional_input_modalities(
     modalities = frozenset(
         _INPUT_MODALITY_BY_VALUE[item]
         for item in values
-        if item in _INPUT_MODALITY_BY_VALUE
+        if item in _INPUT_MODALITY_BY_VALUE and (item != "audio" or allow_audio)
     )
     if ModelInputModality.TEXT not in modalities:
         return None

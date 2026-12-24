@@ -14,6 +14,14 @@ class RequestEndpoint:
     def request_refresh(self) -> None:
         self._refresh_pending = True
 
+    async def rotate_on_rate_limit(
+        self, *, cooldown_seconds: float | None = None
+    ) -> bool:
+        rotator = getattr(self._context, "rotate_on_rate_limit", None)
+        if rotator is None:
+            return False
+        return bool(await rotator(cooldown_seconds=cooldown_seconds))
+
     async def resolve(self) -> HttpEndpoint:
         endpoint = await self._context.endpoint(force_refresh=self._refresh_pending)
         self.snapshot = endpoint

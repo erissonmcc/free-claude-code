@@ -1,5 +1,6 @@
 """Conversation rules and staged transcript values, without runtime I/O."""
 
+import time
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -118,12 +119,13 @@ class SessionState:
         self._session = session
 
     def accept_admission(
-        self, session: CodeSession, run: CodeRun, item: CodeItem
+        self, session: CodeSession, run: CodeRun, item: CodeItem | None
     ) -> None:
         self._session, self._run = session, run
         self._runs[run.id] = run
-        self._items[item.id] = item
-        self._sequence = item.sequence
+        if item is not None:
+            self._items[item.id] = item
+            self._sequence = item.sequence
 
     def accept_prompt(self, prompt: CodePrompt) -> None:
         self._prompts[prompt.id] = prompt
@@ -198,10 +200,11 @@ class SessionState:
             "title",
             "model",
             "reasoning_effort",
+            "service_tier",
             "mode",
         }:
             raise CodeValidationError(
-                "Choose a title, model, effort or mode to update."
+                "Choose a title, model, effort, service_tier or mode to update."
             )
 
     def settings_updates(self, changes: JsonObject) -> dict[str, object]:
@@ -212,14 +215,16 @@ class SessionState:
             if not isinstance(title, str) or not title.strip() or len(title) > 200:
                 raise CodeValidationError("Enter a title of at most 200 characters.")
             updates.update(title=title.strip(), auto_title=False)
-        if changes.keys() & {"model", "reasoning_effort", "mode"} and (
-            self.busy or self.pending
-        ):
-            raise CodeConflictError(
-                "Finish this turn and its prompts before changing settings."
-            )
         if "mode" in changes and changes["mode"] not in get_args(CodeMode.__value__):
             raise CodeValidationError("Choose an available permission mode.")
+        if "service_tier" in changes:
+            raw_tier = changes["service_tier"]
+            if raw_tier is None or raw_tier == "" or raw_tier == "default":
+                updates["service_tier"] = None
+            elif raw_tier in {"fast", "priority"}:
+                updates["service_tier"] = "priority"
+            else:
+                raise CodeValidationError("Choose an available service tier.")
         return updates
 
     def prepare_settings(
@@ -274,6 +279,7 @@ class SessionState:
             model=model,
             reasoning_effort=reasoning_effort,
             mode=mode,
+            active_work_ms=0,
         )
         title = (
             " ".join(text.split())[:80]
@@ -289,6 +295,7 @@ class SessionState:
             kind="user",
             text=text,
             complete=True,
+            raw={"sent_at": time.time_ns() // 1_000_000},
         )
         return session, run, item
 
@@ -378,23 +385,31 @@ class SessionState:
         )
 
     def match_history(
-        self, native: NativeThread, runs: Sequence[CodeRun]
+        self, native: NativeThread, runs: Sequence[CodeRun],
+        message_runs: Mapping[str, str],
     ) -> tuple[tuple[NativeTurn, CodeRun], ...]:
         saved = {run.id: run for run in runs}
+        prior_turns = {run.previous_native_turn_id for run in runs}
+        turns = tuple(turn for turn in native.turns if turn.id not in prior_turns)
+        continuation_ids = {f"{run.id}:screen" for run in runs if run.previous_native_turn_id}
         mapped: dict[str, CodeRun] = {}
-        for turn in native.turns:
+        for turn in turns:
             identities = {
                 item.client_id
                 for item in turn.items
                 if item.kind == "user" and item.client_id
+                and not (item.client_id.startswith("koda-graphics-") and item.text.strip().startswith("<koda_graphics_feedback>") and item.text.strip().endswith("</koda_graphics_feedback>"))
             }
+            receipt_runs = {message_runs[identity] for identity in identities if identity in message_runs}
             candidates = [
                 run
                 for run in saved.values()
                 if run.native_turn_id == turn.id or run.id in identities
+                or run.id in receipt_runs or f"{run.id}:screen" in identities
             ]
             if len(candidates) > 1 or any(
-                identity not in saved for identity in identities
+                identity not in saved and identity not in continuation_ids and identity not in message_runs
+                for identity in identities
             ):
                 raise CodeUnavailableError(
                     "Codex history contains conflicting turn identities. Saved history was retained."
@@ -410,7 +425,6 @@ class SessionState:
                         "Codex history could not be matched to its saved turns."
                     )
                 mapped[turn.id] = run
-        unmatched = [turn for turn in native.turns if turn.id not in mapped]
         pending = [
             run
             for run in saved.values()
@@ -418,6 +432,20 @@ class SessionState:
             and run.native_turn_id is None
             and run.id not in {value.id for value in mapped.values()}
         ]
+        unmatched = [turn for turn in turns if turn.id not in mapped]
+        if self._session.harness == "codex":
+            # Manual compaction runs outside FCC. Aborted attempts can leave
+            # empty turns, which may still be relevant to an unresolved send.
+            unmatched = [
+                turn for turn in unmatched
+                if not (
+                    (turn.items and all(
+                        item.kind == "tool_call" and item.title == "contextCompaction"
+                        for item in turn.items
+                    ))
+                    or (not pending and not turn.items and turn.status in {"failed", "interrupted"})
+                )
+            ]
         if unmatched:
             if len(unmatched) != 1 or len(pending) != 1:
                 raise CodeUnavailableError(
@@ -438,7 +466,7 @@ class SessionState:
                     }
                 ),
             )
-            for turn in native.turns
+            for turn in turns if turn.id in mapped
         )
 
     def native_item(self, update: ItemUpdate) -> CodeItem | None:
@@ -458,10 +486,23 @@ class SessionState:
         existing = self.native_item(update)
         if existing is None and update.kind == "user":
             if update.client_id is not None and update.client_id != run.id:
-                raise CodeUnavailableError(
-                    "Codex returned a different message identity."
+                existing = self._items.get(update.client_id)
+                if (
+                    existing is None or existing.kind != "user" or existing.run_id != run.id
+                    or existing.raw.get("fcc_message_receipt") is not True
+                    or existing.native_turn_id not in {None, update.turn_id}
+                    or existing.native_item_id not in {None, update.item_id}
+                ):
+                    raise CodeUnavailableError("Codex returned a different message identity.")
+            else:
+                existing = self._items.get(run.id) or next(
+                    (
+                        item
+                        for item in self._items.values()
+                        if item.run_id == run.id and item.kind == "user"
+                    ),
+                    None,
                 )
-            existing = self._items.get(run.id)
         if existing is not None and existing.run_id != run.id:
             raise CodeUnavailableError(
                 "Codex returned output belonging to another turn."
@@ -471,6 +512,17 @@ class SessionState:
         preserve = bool(historical and existing and existing.complete)
         raw = _merge_source(existing.raw if existing else {}, update.raw, preserve)
         text, detail = update.text, update.detail
+        if existing is not None and existing.raw.get("fcc_message_receipt") is True:
+            detail = existing.detail
+        if update.kind == "user" and existing and (existing.text or "edit_cutoff" in existing.raw):
+            text = existing.text
+        elif update.kind == "user" and "<contexto_conversa_instantanea>" in text:
+            import re as _re
+            text = _re.sub(
+                r"<contexto_conversa_instantanea>[\s\S]*?</contexto_conversa_instantanea>\s*",
+                "",
+                text,
+            )
         if historical and existing:
             text = (existing.text or text) if preserve else (text or existing.text)
             detail = (

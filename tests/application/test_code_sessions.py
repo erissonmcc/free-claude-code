@@ -33,7 +33,8 @@ def new_id():
 
 
 @pytest_asyncio.fixture
-async def code(database_factory, tmp_path):
+async def code(database_factory, tmp_path, monkeypatch):
+    monkeypatch.setattr(CodeService, "_generate_ai_title", AsyncMock())
     harness = FakeHarness()
     store = SQLiteCodeStore(
         database_factory(tmp_path / "code.db", tmp_path / "code.lock")
@@ -609,11 +610,16 @@ async def test_mode_is_captured_per_turn_and_does_not_recreate_native_process(co
         assert run.mode == mode
         await asyncio.wait_for(harness.wait_inputs(ordinal), 3)
         current = (await service.get_detail(session.id)).session
-        with pytest.raises(CodeConflictError):
-            await service.update_settings(current.id, current.revision, {"mode": "ask"})
+        mid_turn = await service.update_settings(
+            current.id, current.revision, {"mode": "ask"}
+        )
+        assert mid_turn.mode == "ask"
+        assert mid_turn.revision == current.revision + 1
+        assert (await service.get_detail(session.id)).run.mode == mode
         await harness.connections[0].finish(f"turn-{ordinal}")
         await service.wait_idle(session.id)
         session = (await service.get_detail(session.id)).session
+        assert session.mode == "ask"
     assert len(harness.connections) == 1
     assert harness.connections[0].modes == modes
     assert session.native_permission_defaults == harness.permission_defaults
@@ -877,12 +883,18 @@ async def test_selected_model_and_effort_are_session_settings_captured_on_send(c
         )
         await harness.wait_inputs(run.ordinal)
         connection = harness.connections[0]
+        live = (await service.get_detail(session.id)).session
+        updated = await service.update_settings(
+            live.id, live.revision, {"reasoning_effort": "low"}
+        )
+        assert updated.reasoning_effort == "low"
         with pytest.raises(CodeConflictError):
             await service.update_settings(
-                session.id, session.revision + 1, {"reasoning_effort": "low"}
+                live.id, live.revision, {"reasoning_effort": "high"}
             )
         await connection.finish(f"turn-{run.ordinal}")
         session = (await service.get_detail(session.id)).session
+        assert session.reasoning_effort == "low"
     assert connection.efforts == ["medium", "high", "medium"]
     assert {value[2] for value in connection.inputs} == {"provider/other"}
     assert len(harness.connections) == 1
@@ -1768,8 +1780,13 @@ async def test_restart_preserves_receipt_and_does_not_replay_input(
         )
         assert repeat.id == run.id
         assert repeat.status == "interrupted"
-        assert len(harness.connections) == 1
-        assert harness.connections[0].inputs == [(run.id, "once", "provider/model")]
+        # A read-only history connection is allowed, but without a matching
+        # interrupted native checkpoint neither replay nor continuation is sent.
+        while second._jobs:
+            await asyncio.wait_for(asyncio.gather(*tuple(second._jobs)), 3)
+        assert [i for conn in harness.connections for i in conn.inputs] == [
+            (run.id, "once", "provider/model")
+        ]
     finally:
         await second.close()
         await close_code_database(second)
@@ -2246,7 +2263,12 @@ async def test_buffer_staging_and_each_flush_preserve_commit_and_observer_order(
         else:
             await service.get_detail(session.id)
 
-        event = await asyncio.wait_for(anext(aiter(subscription)), 3)
+        async with asyncio.timeout(3):
+            feed = aiter(subscription)
+            event = await anext(feed)
+            # Transient spinner status is distinct from saved transcript events.
+            while event.event == "activity.updated":
+                event = await anext(feed)
         assert event.event == "item.updated"
         assert event.id == before.cursor + 1
         assert event.data["version"] == before.version + (
@@ -2535,6 +2557,38 @@ async def test_fork_uses_native_selected_message_and_keeps_original_session(code
 
 
 @pytest.mark.asyncio
+async def test_regenerate_rebinds_user_message_to_new_native_turn(code):
+    service, harness, _ = code
+    session = await session_for(code)
+    run = await service.send(session.id, new_id(), session.revision, "question", expected_epoch=service.epoch)
+    await asyncio.wait_for(harness.started.wait(), 3)
+    first = harness.connections[-1]
+    await first.text("turn-1", "old-user", "question", kind="user", complete=True)
+    await first.text("turn-1", "old-answer", "answer", complete=True)
+    await first.finish("turn-1")
+    await service.wait_idle(session.id)
+    detail = await service.get_detail(session.id)
+    user = next(item for item in detail.items if item.kind == "user")
+    answer = next(item for item in detail.items if item.kind == "text")
+    assert user.native_turn_id == "turn-1"
+    harness.started.clear()
+    replacement = await service.regenerate(session.id, answer.id, detail.session.revision)
+    assert replacement.id == run.id
+    await asyncio.wait_for(harness.started.wait(), 3)
+    second = harness.connections[-1]
+    await second.text("turn-2", "new-user", "question", kind="user", complete=True)
+    await second.text("turn-2", "new-answer", "replacement", complete=True)
+    await second.finish("turn-2")
+    await asyncio.wait_for(service.wait_idle(session.id), 3)
+    detail = await service.get_detail(session.id)
+    users = [item for item in detail.items if item.kind == "user"]
+    assert len(users) == 1 and users[0].id == user.id
+    assert users[0].native_turn_id == "turn-2" and users[0].native_item_id == "new-user"
+    assert [item.text for item in detail.items if item.kind == "text"] == ["replacement"]
+    assert (await service._store.get_run(session.id, run.id)).status == "completed"
+
+
+@pytest.mark.asyncio
 async def test_regenerate_replaces_answer_without_adding_another_user_message(code, monkeypatch):
     from free_claude_code.application.code_sessions.models import NativeThread
     service,harness,directory=code
@@ -2556,3 +2610,926 @@ async def test_regenerate_replaces_answer_without_adding_another_user_message(co
     assert service._owners[source.id].state.next_sequence() > answer.sequence
     await harness.connections[-1].finish("turn-1")
     await service.wait_idle(source.id)
+
+@pytest.mark.asyncio
+async def test_only_sdk_authored_progress_is_emitted_not_tool_description(code):
+    """A command's description belongs in Work, never in the shimmer."""
+    service, harness, _ = code
+    session = await session_for(code)
+    run = await service.send(
+        session.id, new_id(), session.revision, "Corrigir animação",
+        expected_epoch=service.epoch,
+    )
+    await asyncio.wait_for(harness.started.wait(), 3)
+    connection = harness.connections[0]
+    subscription, _ = await service.subscribe()
+    stream = subscription.__aiter__()
+    try:
+        await connection.sink(HarnessEvent(
+            connection.generation, connection.thread_id, "item", turn_id="turn-1",
+            item=ItemUpdate("turn-1", "tool-1", "tool_call", title="Bash",
+                text='{"command":"mkdir project"}',
+                raw={"input": {"description": "Criar a pasta do novo projeto"}},
+                complete=True),
+        ))
+        await connection.sink(HarnessEvent(
+            connection.generation, connection.thread_id, "item", turn_id="turn-1",
+            item=ItemUpdate("turn-1", "answer-1", "text",
+                text="Resposta do Claude que não é progresso", complete=True),
+        ))
+        await connection.sink(HarnessEvent(
+            connection.generation, connection.thread_id, "activity", turn_id="turn-1",
+            message="Reorganizando os arquivos do projeto",
+            raw={"source": "sdk", "phase": "summary"},
+        ))
+        async with asyncio.timeout(3):
+            sdk_event = await anext(stream)
+            while sdk_event.event != "activity.updated":
+                sdk_event = await anext(stream)
+        assert sdk_event.data["run_id"] == run.id
+        assert sdk_event.data["label"] == "Reorganizando os arquivos do projeto"
+        assert sdk_event.data["source"] == "sdk"
+        assert sdk_event.data["phase"] == "summary"
+        assert "Criar a pasta do novo projeto" not in str(sdk_event.data)
+        await connection.finish("turn-1")
+    finally:
+        await subscription.aclose()
+
+
+@pytest.mark.asyncio
+async def test_compaction_activity_events_are_ephemeral_and_end_cleanly(code):
+    service, harness, _ = code
+    session = await session_for(code)
+    run = await service.send(session.id, new_id(), session.revision,
+        'Resuma esta conversa', expected_epoch=service.epoch)
+    await asyncio.wait_for(harness.started.wait(), 3)
+    # The turn_started event is committed asynchronously after harness.started.
+    # Let that durable transition settle before measuring transient events.
+    await asyncio.sleep(0.08)
+    conn = harness.connections[0]
+    subscription, _ = await service.subscribe()
+    feed = subscription.__aiter__()
+    try:
+        old_version = service._version
+        for phase, label in [('compacting','Compactando conversa…'),
+                             ('compact_end','Pensando...')]:
+            await conn.sink(HarnessEvent(conn.generation,conn.thread_id,'activity',turn_id='turn-1',
+                message=label,raw={'phase':phase,'source':'sdk'}))
+            async with asyncio.timeout(3):
+                event = await anext(feed)
+                while event.event != 'activity.updated':
+                    event = await anext(feed)
+            assert event.data['run_id'] == run.id
+            assert event.data['phase'] == phase
+            assert event.data['label'] == label
+            assert event.data['source'] == 'sdk'
+            assert service._version == old_version, 'spinner states cannot mutate history version'
+        await conn.finish('turn-1')
+    finally:
+        await subscription.aclose()
+
+
+@pytest.mark.asyncio
+async def test_sdk_tool_progress_heartbeats_reach_ui_and_do_not_advance_cursor(code):
+    service, harness, _ = code
+    session = await session_for(code)
+    run = await service.send(session.id, new_id(), session.revision,
+        'Execute um comando', expected_epoch=service.epoch)
+    await asyncio.wait_for(harness.started.wait(), 3)
+    await asyncio.sleep(0.08)
+    conn = harness.connections[0]
+    subscription, _ = await service.subscribe()
+    feed = subscription.__aiter__()
+    try:
+        cursor = service._version
+        for phase,label,heartbeat in [('tool','Executando comando',False),
+                                       ('tool','Executando comando',True),
+                                       ('thinking','Pensando...',False)]:
+            await conn.sink(HarnessEvent(conn.generation,conn.thread_id,'activity',
+                turn_id='turn-1',message=label,
+                raw={'phase':phase,'source':'sdk','heartbeat':heartbeat}))
+            async with asyncio.timeout(3):
+                progress=await anext(feed)
+                while progress.event != 'activity.updated':
+                    progress=await anext(feed)
+            assert progress.data['run_id']==run.id
+            assert progress.data['phase']==phase
+            assert progress.data['label']==label
+            assert progress.data['source']=='sdk'
+            assert service._version==cursor
+        await conn.finish('turn-1')
+    finally:
+        await subscription.aclose()
+
+
+@pytest.mark.asyncio
+async def test_codex_steered_message_matches_receipt_live_and_after_reconnect(code, monkeypatch):
+    service, harness, _ = code
+    session = await session_for(code)
+    run_id, message_id = new_id(), new_id()
+    await service.send(session.id, run_id, session.revision, "start", expected_epoch=service.epoch)
+    await harness.started.wait()
+    connection = harness.connections[0]
+    turn_id = "turn-1"
+    update = ItemUpdate(turn_id, "native-message", "user", text="continue",
+                        client_id=message_id, complete=True)
+
+    async def steer(native_turn_id, client_id, text):
+        assert (native_turn_id, client_id, text) == (turn_id, message_id, "continue")
+        harness.histories[connection.thread_id].append(update)
+        await connection.sink(HarnessEvent(
+            connection.generation, connection.thread_id, "item", turn_id=turn_id, item=update,
+        ))
+
+    monkeypatch.setattr(connection, "steer_turn", steer, raising=False)
+    receipt = await service.send_message(session.id, run_id, message_id, "continue", expected_epoch=service.epoch)
+    assert receipt["status"] == "forwarded"
+    item = await service._store.get_item(session.id, message_id)
+    assert item.native_item_id == "native-message"
+    assert item.detail == "forwarded"
+    await connection.finish(turn_id)
+    await service.wait_idle(session.id)
+    await connection.close()
+
+    detail = await service.get_detail(session.id)
+    later = new_id()
+    harness.input_changed.clear()
+    await service.send(session.id, later, detail.session.revision, "next", expected_epoch=service.epoch)
+    await asyncio.wait_for(harness.input_changed.wait(), 2)
+    assert harness.connections[1].inputs[0][0] == later
+    detail = await service.get_detail(session.id)
+    assert [item.text for item in detail.items if item.run_id == run_id and item.kind == "user"] == [
+        "start", "continue",
+    ]
+    await harness.connections[1].finish("turn-2")
+
+
+@pytest.mark.asyncio
+async def test_retry_links_original_without_conflating_equal_messages(code):
+    from free_claude_code.api.code_sessions_routes import _item_payload
+
+    service, harness, _ = code
+    session = await session_for(code)
+    original = await service.send(
+        session.id, new_id(), session.revision, "Same prompt", expected_epoch=service.epoch
+    )
+    await asyncio.wait_for(harness.started.wait(), 3)
+    connection = harness.connections[0]
+    await connection.finish("turn-1", "failed", "retryable")
+    await service.wait_idle(session.id)
+    session = (await service.get_detail(session.id)).session
+    retry = await service.send(
+        session.id, new_id(), session.revision, original.text,
+        expected_epoch=service.epoch, retry_of=original.id,
+    )
+    items = (await service.get_detail(session.id)).items
+    assert "retry_of" not in _item_payload(next(i for i in items if i.id == original.id))
+    assert _item_payload(next(i for i in items if i.id == retry.id))["retry_of"] == original.id
+
+
+@pytest.mark.asyncio
+async def test_editing_user_message_replaces_it_and_rewinds_later_turns(code):
+    service, harness, _ = code
+    session = await session_for(code)
+    for index, text in enumerate(("keep me", "replace me", "remove me"), 1):
+        if index > 1:
+            harness.started.clear()
+        run = await service.send(
+            session.id, new_id(), session.revision, text, expected_epoch=service.epoch
+        )
+        await asyncio.wait_for(harness.started.wait(), 3)
+        connection = harness.connections[0]
+        await connection.finish(f"turn-{index}")
+        await service.wait_idle(session.id)
+        session = (await service.get_detail(session.id)).session
+        if index == 2:
+            edited_id = run.id
+
+    harness.started.clear()
+    edited = await service.regenerate(
+        session.id, edited_id, session.revision, edited_text="new text"
+    )
+    await asyncio.wait_for(harness.started.wait(), 3)
+    detail = await service.get_detail(session.id)
+    assert [item.text for item in detail.items if item.kind == "user"] == ["keep me", "new text"]
+    assert edited.id != edited_id
+    assert len(harness.connections) == 2
+    assert "keep me" in harness.connections[-1].inputs[-1][1]
+    assert "remove me" not in harness.connections[-1].inputs[-1][1]
+
+
+@pytest.mark.asyncio
+async def test_instant_message_edit_sends_only_prefix_and_new_image(code, monkeypatch):
+    from contextlib import asynccontextmanager
+    import json
+    import httpx
+
+    service, harness, directory = code
+    monkeypatch.setenv("KODA_GRAPHICS_DB", str(directory / "graphics.db"))
+    harness.efforts = (*harness.efforts, "instant")
+    session = await session_for(code)
+    session = await service.update_settings(session.id, session.revision, {"reasoning_effort": "instant"})
+    requests = []
+
+    class Response:
+        status_code = 200
+
+        async def aiter_lines(self):
+            yield "data: " + json.dumps({
+                "type": "content_block_delta",
+                "delta": {"type": "text_delta", "text": f"answer {len(requests)}"},
+            })
+            yield 'data: {"type":"message_stop"}'
+
+    class Client:
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+
+        @asynccontextmanager
+        async def stream(self, *args, **kwargs):
+            requests.append(kwargs["json"])
+            yield Response()
+
+    monkeypatch.setattr(httpx, "AsyncClient", Client)
+    for message in ("prefix", "edit this", "later"):
+        run = await service.send(
+            session.id, new_id(), session.revision, message, expected_epoch=service.epoch,
+        )
+        if message == "edit this":
+            selected_id = run.id
+        await asyncio.wait_for(service.wait_idle(session.id), 3)
+        session = (await service.get_detail(session.id)).session
+
+    image_dir = service._attachments._session_directory(session.id)
+    image_dir.mkdir(parents=True, exist_ok=True)
+    image_id = new_id()
+    (image_dir / f"{image_id}.png").write_bytes(b"image-bytes")
+    await service.regenerate(
+        session.id, selected_id, session.revision, edited_text="corrected",
+        attachment_ids=[image_id],
+    )
+    await asyncio.wait_for(service.wait_idle(session.id), 3)
+    messages = requests[-1]["messages"]
+    assert messages[:2] == [
+        {"role": "user", "content": "prefix"}, {"role": "assistant", "content": "answer 1"},
+    ]
+    assert len(messages) == 3
+    assert messages[-1]["content"][0] == {"type": "text", "text": "corrected"}
+    assert messages[-1]["content"][1]["source"]["media_type"] == "image/png"
+    assert messages[-1]["content"][1]["source"]["data"] == "aW1hZ2UtYnl0ZXM="
+
+
+@pytest.mark.asyncio
+async def test_cli_live_history_and_handoff(code, monkeypatch):
+    from contextlib import closing
+    import json
+    import sqlite3
+
+    service, harness, home = code
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    (home / "sessions").mkdir()
+    path = home / "sessions/history.jsonl"
+    tid, turn = new_id(), new_id()
+    with closing(sqlite3.connect(home / "state_5.sqlite")) as db, db:
+        db.execute("CREATE TABLE threads(id,rollout_path,cwd,title,model,created_at,updated_at,source,archived,model_provider)")
+        db.execute("INSERT INTO threads VALUES(?,?,?,?,?,1,2,'cli',0,'openai')", (tid, str(path), str(home), "Teste", harness.model))
+
+    def event(kind, **kwargs):
+        return json.dumps(dict(type="event_msg", timestamp="2026-01-01T00:00:00Z",
+                               payload=dict(type=kind, turn_id=turn, **kwargs))) + "\n"
+
+    path.write_text(event("task_started") + event("item_completed", item=dict(
+        type="UserMessage", content=[dict(text="oi")])))
+    assert not (await service.list_sessions()).sessions
+    session, = (await service.list_sessions(include_cli=True)).sessions
+    first = await service.get_detail(session.id)
+    assert first.cli_running and first.items[0].text == "oi"
+    with pytest.raises(CodeConflictError, match="CLI"):
+        await service.send(session.id, new_id(), session.revision, "segue", expected_epoch=service.epoch)
+    with path.open("a") as f:
+        f.write(event("item_completed", item=dict(type="AgentMessage", content=[dict(text="ok")])).rstrip())
+    assert len((await service.get_detail(session.id)).items) == 1
+    with path.open("a") as f:
+        f.write("\n" + event("task_complete"))
+    detail = await service.get_detail(session.id)
+    assert not detail.cli_running and [i.text for i in detail.items] == ["oi", "ok"]
+    harness.histories[tid] = [ItemUpdate(turn, "a", "user", text="oi", client_id=new_id())]
+    await service.send(session.id, new_id(), session.revision, "segue", expected_epoch=service.epoch)
+    await asyncio.wait_for(harness.submitted.wait(), 3)
+    assert harness.connections[-1].resumed == [tid]
+    assert [i.text for i in (await service.get_detail(session.id)).items][:3] == ["oi", "ok", "segue"]
+
+
+@pytest.mark.asyncio
+async def test_continuation_preserves_user_history(code):
+    service, harness, _ = code
+    session = await session_for(code)
+    original = await service.send(
+        session.id, new_id(), session.revision, "first", expected_epoch=service.epoch
+    )
+    await asyncio.wait_for(harness.started.wait(), 3)
+    connection = harness.connections[0]
+    await connection.finish("turn-1", "interrupted")
+    await service.wait_idle(session.id)
+    detail = await service.get_detail(session.id)
+    harness.started.clear()
+    await service.send(
+        session.id, new_id(), detail.session.revision, "",
+        expected_epoch=service.epoch, continue_of=original.id,
+    )
+    await asyncio.wait_for(harness.started.wait(), 3)
+    assert connection.inputs[-1][1] == ""
+    items = (await service.get_detail(session.id)).items
+    assert [item.text for item in items if item.kind == "user"] == ["first"]
+
+
+@pytest.mark.asyncio
+async def test_proxy_media_tool_is_published_and_persisted(code, monkeypatch):
+    from free_claude_code.providers.openai_responses import local_video
+
+    service, harness, _ = code
+    session = await session_for(code)
+    original_prepare = harness.prepare
+    async def prepare(model, effort, mode, service_tier=None):
+        return await original_prepare(model, effort, mode)
+    monkeypatch.setattr(harness, "prepare", prepare)
+    run = await service.send(session.id, new_id(), session.revision,
+        "Watch a video", expected_epoch=service.epoch)
+    await asyncio.wait_for(harness.started.wait(), 3)
+    conn = harness.connections[0]
+    subscription, _ = await service.subscribe()
+    feed = subscription.__aiter__()
+    req_id = new_id()
+    local_video.bind_request_session(req_id, session.id, service.record_proxy_tool_call)
+    try:
+        args = {"source_ref": "/tmp/test.mp4"}
+        item_id = None
+        for status in ("running", "completed"):
+            await local_video.emit_tool_event(req_id, "media-1", "video_inspector", args,
+                status=status, output_text="metadata" if status == "completed" else "")
+            async with asyncio.timeout(3):
+                while True:
+                    event = await anext(feed)
+                    if event.event == "item.updated" and event.data["item"]["title"] == "video_inspector":
+                        break
+            item = event.data["item"]
+            assert item["run_id"] == run.id
+            assert item["complete"] is (status == "completed")
+            assert event.data["runs"][0]["id"] == run.id
+            if item_id is None:
+                item_id = item["id"]
+            assert item["id"] == item_id
+            saved = await service._store.get_item(session.id, item_id)
+            assert saved.raw["arguments"] == args
+            assert saved.complete is (status == "completed")
+        assert saved.detail == "metadata"
+        await conn.finish("turn-1")
+        await service.wait_idle(session.id)
+    finally:
+        local_video.unbind_request_session(req_id)
+        await subscription.aclose()
+
+
+@pytest.mark.asyncio
+async def test_linked_project_relocates_idle_session_and_reopens_agent(code, monkeypatch):
+    import json
+
+    service, harness, directory = code
+    session = await session_for(code)
+    old_cwd = session.cwd
+    target = directory / "new-project"
+    target.mkdir()
+    registry = directory / "projects.json"
+    monkeypatch.setenv("FCC_PROJECTS_FILE", str(registry))
+    other = await session_for(code)
+    run = await service.send(session.id, new_id(), session.revision, "before", expected_epoch=service.epoch)
+    await harness.wait_inputs(1)
+    first = harness.connections[0]
+    original_thread = (await service.get_detail(session.id)).session.native_thread_id
+    registry.write_text(json.dumps({"projects": [{"cwd": str(target), "session_ids": [session.id]}]}))
+    # Running turns must remain on their original cwd.
+    assert (await service.sync_project_cwd(session.id)).cwd == old_cwd
+    assert not first.closed
+    await first.finish(f"turn-{run.ordinal}")
+    await service.wait_idle(session.id)
+    # An existing mismatch is also repaired on the next send, even without visiting the project list.
+    previous = await service._store.get_session(session.id)
+    second = await service.send(session.id, new_id(), previous.revision, "after", expected_epoch=service.epoch)
+    await harness.wait_inputs(2)
+    assert first.closed
+    assert len(harness.connections) == 2
+    assert service._owners[session.id].connection_cwd == str(target)
+    actual = (await service.get_detail(session.id)).session
+    assert actual.cwd == str(target)
+    assert actual.native_thread_id == original_thread
+    assert (await service.get_detail(other.id)).session.cwd == old_cwd
+    await harness.connections[-1].finish(f"turn-{second.ordinal}")
+    await service.wait_idle(session.id)
+
+@pytest.mark.asyncio
+async def test_graphics_feedback_automatic_native_delivery_and_history(code, monkeypatch):
+    import json
+    from free_claude_code import graphics as g
+    service, harness, directory = code
+    monkeypatch.setenv("KODA_GRAPHICS_DB",str(directory/"graphics.db"))
+    session=await session_for(code)
+    run=await service.send(session.id,new_id(),session.revision,"chart",expected_epoch=service.epoch)
+    await asyncio.wait_for(harness.started.wait(),3)
+    connection=harness.connections[0]
+    receipt=g.register_graphics({"ids":["chart_001"]})
+    token=json.loads(receipt.split(":",1)[1])["token"]
+    got=asyncio.Event()
+    async def steer(turn_id,op,text):
+        assert turn_id=="turn-1"
+        assert g.is_internal_feedback(text)
+        assert '"chartId":"chart_001"' in text
+        update=ItemUpdate(turn_id,"feedback-native","user",text=text,client_id=op,complete=True)
+        harness.histories[connection.thread_id].append(update)
+        await connection.sink(HarnessEvent(connection.generation,connection.thread_id,"item",turn_id=turn_id,item=update))
+        got.set()
+    monkeypatch.setattr(connection,"steer_turn",steer,raising=False)
+    for update in [
+        ItemUpdate("turn-1","register","tool_call",title="mcp__koda_graphics__register_graphics",text='{"ids":["chart_001"]}',detail=receipt,complete=True),
+        ItemUpdate("turn-1","chart","text",text='<chart id="chart_001">...</chart>',complete=True),
+    ]:
+        await connection.sink(HarnessEvent(connection.generation,connection.thread_id,"item",turn_id="turn-1",item=update))
+    g.record_feedback(token,dict(event="chart_rendered",chartId="chart_001",success=False,type="bar",width=0,height=0,renderTime=42,error="Invalid chart"))
+    await service.deliver_graphics_feedback()
+    await asyncio.wait_for(got.wait(),3)
+    await connection.finish("turn-1")
+    await service.wait_idle(session.id)
+    assert [i.text for i in (await service.get_detail(session.id)).items if i.kind=="user"]==["chart"]
+    await connection.close()
+    session=(await service.get_detail(session.id)).session
+    harness.input_changed.clear()
+    await service.send(session.id,new_id(),session.revision,"next",expected_epoch=service.epoch)
+    await asyncio.wait_for(harness.input_changed.wait(),3)
+    assert [i.text for i in (await service.get_detail(session.id)).items if i.kind=="user"]==["chart","next"]
+    await harness.connections[-1].finish("turn-2")
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("success", [True, False])
+async def test_graphics_feedback_instant_hidden_continuation(code, monkeypatch, success):
+    import copy,json,httpx
+    from contextlib import asynccontextmanager
+    from free_claude_code import graphics as g
+    service,harness,directory=code
+    monkeypatch.setenv("KODA_GRAPHICS_DB",str(directory/"graphics.db"))
+    harness.efforts=(*harness.efforts,"instant")
+    session=await session_for(code)
+    session=await service.update_settings(session.id,session.revision,{"reasoning_effort":"instant"})
+    requests=[]
+    chart='\n```graphics\n<chart type="bar" id="chart_001">\n<series name="A">\n["Jan",100]\n</series>\n</chart>\n```'
+    class Response:
+        status_code=200
+        def __init__(self, events): self.events=events
+        async def aiter_lines(self):
+            for event in self.events: yield "data: "+json.dumps(event)
+    class Client:
+        def __init__(self,*a,**kw): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self,*a): pass
+        @asynccontextmanager
+        async def stream(self,*a,**kw):
+            payload=copy.deepcopy(kw["json"])
+            requests.append(payload)
+            assert "graphics_feedback" not in {t["name"] for t in payload.get("tools",[])}
+            if len(requests)==1:
+                events=[{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"register","name":"register_graphics"}},{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":'{"ids":["chart_001"]}'}}]
+            elif len(requests)==2:
+                receipt=payload["messages"][-1]["content"][0]["content"]
+                token=json.loads(receipt.split(":",1)[1])["token"]
+                g.record_feedback(token,dict(event="chart_rendered",chartId="chart_001",success=success,type="bar",width=800 if success else 0,height=400 if success else 0,renderTime=42))
+                events=[{"type":"content_block_delta","delta":{"type":"text_delta","text":chart}}]
+            else:
+                assert not success and len(requests)==3
+                observed = [m for m in payload["messages"] if isinstance(m.get("content"),str)
+                            and "<koda_graphics_feedback>" in m["content"]]
+                assert observed and all(m["role"]=="assistant" for m in observed)
+                assert '"chartId":"chart_001"' in observed[-1]["content"]
+                events=[{"type":"content_block_delta","delta":{"type":"text_delta","text":" "}},{"type":"message_stop"}]
+            yield Response(events)
+    monkeypatch.setattr(httpx,"AsyncClient",Client)
+    await service.send(session.id,new_id(),session.revision,"make a chart",expected_epoch=service.epoch)
+    await asyncio.wait_for(service.wait_idle(session.id),5)
+    detail=await service.get_detail(session.id)
+    assert len(requests)==(2 if success else 3)
+    assert [i.text for i in detail.items if i.kind=="user"]==["make a chart"]
+    assert [i.text for i in detail.items if i.kind=="text"]==[chart]
+    assert len(g.pending_feedback("fcc:"+session.id))==(1 if success else 0)
+    assert detail.run.status=="completed"
+    assert all(i.complete for i in detail.items if i.kind=="text")
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("patch_in_place", [False, True])
+async def test_instant_render_error_interrupts_open_stream_and_repairs_same_run(code, monkeypatch, patch_in_place):
+    import copy
+    import httpx
+    import json
+    from contextlib import asynccontextmanager
+    from free_claude_code import graphics as graphics
+
+    service, harness, directory = code
+    monkeypatch.setenv("KODA_GRAPHICS_DB", str(directory / "graphics.db"))
+    harness.efforts = (*harness.efforts, "instant")
+    session = await session_for(code)
+    session = await service.update_settings(session.id, session.revision, {"reasoning_effort": "instant"})
+    cancelled_invalid_stream = asyncio.Event()
+    never = asyncio.Event()
+    requests = []
+    invalid = 'Vou fazer um cronômetro.\n\n```koda-ui\n<ui id="clock">\n{"children":[{"type":"button","border":true}]}\n</ui>\n```'
+    fixed = '```koda-ui\n<ui id="clock_fixed">\n{"children":[{"type":"text","text":"00:00"}]}\n</ui>\n```'
+
+    def sse(event):
+        return "data: " + json.dumps(event)
+
+    def text(message):
+        return sse({"type":"content_block_delta","delta":{"type":"text_delta","text":message}})
+
+    class Response:
+        status_code = 200
+
+        def __init__(self, index, payload):
+            self.index = index
+            self.payload = payload
+
+        async def aiter_lines(self):
+            if self.index == 3 and patch_in_place:
+                yield sse({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"patch","name":"repair_ui"}})
+                command={"id":"clock","path":["children",0,"border"],"action":"remove"}
+                yield sse({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":json.dumps(command)}})
+            elif self.index in (1, 3):
+                visual_id = "clock" if self.index == 1 else "clock_fixed"
+                yield sse({"type":"content_block_start","index":0,"content_block":{
+                    "type":"tool_use","id":f"register-{self.index}","name":"register_ui"}})
+                yield sse({"type":"content_block_delta","index":0,"delta":{
+                    "type":"input_json_delta","partial_json":json.dumps({"ids":[visual_id]})}})
+            elif self.index == 2:
+                receipt = self.payload["messages"][-1]["content"][0]["content"]
+                token = json.loads(receipt.split(":", 1)[1])["token"]
+                yield text(invalid[:-3])
+                assert not graphics.closed_visual_ids(invalid[:-3])
+                yield text(invalid[-3:])
+                await asyncio.sleep(.05)
+                graphics.record_feedback(token, dict(event="ui_rendered",uiId="clock",success=False,
+                    type="interactive",width=0,height=0,renderTime=15,error="Propriedade desconhecida: border"))
+                await service.deliver_graphics_feedback()
+                try:
+                    await never.wait()
+                finally:
+                    cancelled_invalid_stream.set()
+            else:
+                yield text("Continuação depois da interface." if patch_in_place else fixed)
+                yield sse({"type":"message_stop"})
+
+    class Client:
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+
+        @asynccontextmanager
+        async def stream(self, *args, **kwargs):
+            payload = copy.deepcopy(kwargs["json"])
+            requests.append(payload)
+            index = len(requests)
+            if index == 3:
+                assert cancelled_invalid_stream.is_set()
+                observed = [m for m in payload["messages"] if isinstance(m.get("content"),str)
+                            and "Propriedade desconhecida: border" in m["content"]]
+                assert observed and all(m["role"]=="assistant" for m in observed)
+                assert any(t["name"] == "repair_ui" for t in payload["tools"])
+            assert index <= 4
+            yield Response(index,payload)
+
+    monkeypatch.setattr(httpx,"AsyncClient",Client)
+    await service.send(session.id,new_id(),session.revision,"gere um cronômetro",expected_epoch=service.epoch)
+    await asyncio.wait_for(service.wait_idle(session.id),6)
+    detail=await service.get_detail(session.id)
+    assert len(requests)==4
+    assert [item.text for item in detail.items if item.kind=="user"]==["gere um cronômetro"]
+    visible = [item.text for item in detail.items if item.kind=="text"]
+    if patch_in_place:
+        assert visible == [invalid.replace(',"border":true',''),"Continuação depois da interface."]
+    else:
+        assert visible == [invalid, fixed]
+    assert detail.run.status=="completed"
+    assert not graphics.pending_feedback("fcc:"+session.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("compose_message, compact",[(False,False),(True,False),(True,"legacy"),(True,"rules")])
+async def test_generate_ui_composes_from_responses_argument_deltas(code, monkeypatch, compose_message, compact):
+    import httpx
+    import json
+    from contextlib import asynccontextmanager
+    from free_claude_code import graphics
+    from free_claude_code.core.openai_responses.provider_stream import ResponsesProviderStream
+
+    service, harness, directory = code
+    monkeypatch.setenv("KODA_GRAPHICS_DB", str(directory / "graphics.db"))
+    harness.efforts = (*harness.efforts, "instant")
+    session = await session_for(code)
+    session = await service.update_settings(session.id, session.revision, {"reasoning_effort": "instant"})
+    before_tick = (
+        '{"definition":{"runtime":{"state":{"seconds":0,"running":true}},'
+        '"children":[{"type":"display","expr":{"var":"seconds"}}],'
+    )
+    after_tick = '"events":{"tick":[{"do":"set","key":"seconds","value":{"op":"add","args":[{"var":"seconds"},1]}}]},"tickMs":1000}}'
+    tool_name = "compose_message" if compose_message else "generate_ui"
+    if compose_message:
+        before_tick = ('{"parts":[{"text":"Status: "},{"id":"v1","badge":{"text":"Funcionando","color":"success"}},'
+            '{"text":" na conversa."},{"id":"v2","widget":'+before_tick.split(":",1)[1])
+        after_tick += ',{"text":"Pronto."},{"id":"v3","highlight":{"text":"Agora"}}]}'
+    if compact:
+        state = '<state seconds="0" running="true"/>' if compact == "rules" else '<state>{"seconds":0,"running":true}</state>'
+        rules = (
+            'tick: seconds = add($seconds, 1)' if compact == "rules"
+            else '{"tick":[{"do":"set","key":"seconds","value":{"op":"add","args":[{"var":"seconds"},1]}}]}'
+        )
+        before_tick = (
+            '{"parts":[{"text":"Status: "},{"id":"v1","markup":'
+            + json.dumps('<badge color="success">Funcionando</badge>')
+            + '},{"text":" na conversa."},{"id":"v2","markup":'
+            + json.dumps(f'<ui tickMs="1000">{state}<display expr="$seconds"/>')[:-1]
+        )
+        after_tick = (
+            json.dumps(f'<events>{rules}</events></ui>')[1:]
+            + '},{"text":"Pronto."},{"id":"v3","highlight":{"text":"Agora"}}]}'
+        )
+    requests = []
+
+    class Response:
+        status_code = 200
+
+        def __init__(self, round_number):
+            self.round_number = round_number
+
+        async def aiter_lines(self):
+            if self.round_number == 1:
+                bridge = ResponsesProviderStream(message_id="msg_ui", model="test", input_tokens=1)
+                def feed(kind, data):
+                    for frame in bridge.feed(kind, data):
+                        yield from frame.splitlines()
+                item = {"id":"fc_clock","call_id":"call_clock","type":"function_call","name":tool_name}
+                for line in feed("response.output_item.added", {"item":item}):
+                    yield line
+                for line in feed("response.function_call_arguments.delta", {"item_id":"fc_clock","delta":before_tick}):
+                    yield line
+                detail = await service.get_detail(session.id)
+                preview = next(i for i in detail.items if i.kind=="text" and "koda-ui" in i.text)
+                assert not preview.complete
+                assert '"seconds"' in preview.text
+                if not compact:
+                    assert '"tickMs"' not in preview.text
+                closed = graphics.closed_visual_ids(preview.text)
+                assert len(closed) == (1 if compose_message else 0)
+                if compose_message:
+                    assert preview.text.startswith("Status: <koda-span ")
+                    assert "Funcionando</koda-span> na conversa." in preview.text
+                for line in feed("response.function_call_arguments.delta", {"item_id":"fc_clock","delta":after_tick}):
+                    yield line
+                for line in feed("response.output_item.done", {"item":dict(item,arguments=before_tick+after_tick)}):
+                    yield line
+                for line in feed("response.completed", {"response":{"status":"completed","output":[item]}}):
+                    yield line
+            else:
+                pytest.fail("A complete visual answer must not need a second model request.")
+
+    class Client:
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+
+        @asynccontextmanager
+        async def stream(self, *args, **kwargs):
+            requests.append(kwargs["json"])
+            yield Response(len(requests))
+
+    monkeypatch.setattr(httpx,"AsyncClient",Client)
+    await service.send(session.id,new_id(),session.revision,"gere o cronômetro",expected_epoch=service.epoch)
+    await asyncio.wait_for(service.wait_idle(session.id),6)
+    detail = await service.get_detail(session.id)
+    assert detail.run.status=="completed"
+    assert len(requests)==1
+    assert any(tool["name"]=="compose_message" for tool in requests[0]["tools"])
+    assert all(tool["name"]!="generate_ui" for tool in requests[0]["tools"])
+    widgets=[i for i in detail.items if i.kind=="text" and "koda-ui" in i.text]
+    assert len(widgets)==1 and '"tickMs":1000' in widgets[0].text
+    if compose_message:
+        assert "Pronto.<koda-span " in widgets[0].text
+        assert widgets[0].text.count("<koda-span ")==2
+        assert not graphics.pending_feedback("fcc:"+session.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual_stop",[False,True])
+async def test_instant_stalled_model_finishes_even_without_sse_output(code, monkeypatch, manual_stop):
+    import httpx
+    from contextlib import asynccontextmanager
+
+    service, harness, _directory = code
+    monkeypatch.setattr(type(service),"_instant_idle_seconds", 5.0 if manual_stop else 0.12)
+    harness.efforts = (*harness.efforts, "instant")
+    session = await session_for(code)
+    session = await service.update_settings(session.id, session.revision, {"reasoning_effort":"instant"})
+    streaming = asyncio.Event()
+    closed = asyncio.Event()
+
+    class Response:
+        status_code = 200
+        async def aiter_lines(self):
+            streaming.set()
+            while True:
+                yield ': keepalive'
+                await asyncio.sleep(.015)
+
+    class Client:
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        @asynccontextmanager
+        async def stream(self,*args,**kwargs):
+            try:
+                yield Response()
+            finally:
+                closed.set()
+
+    monkeypatch.setattr(httpx,"AsyncClient",Client)
+    run_id=new_id()
+    await service.send(session.id,run_id,session.revision,"oi",expected_epoch=service.epoch)
+    await asyncio.wait_for(streaming.wait(),1)
+    if manual_stop:
+        await service.stop(session.id,run_id)
+    await asyncio.wait_for(service.wait_idle(session.id),1)
+    detail=await service.get_detail(session.id)
+    assert closed.is_set()
+    assert detail.run.status==("interrupted" if manual_stop else "failed")
+    if not manual_stop:
+        assert "parou de enviar" in detail.run.error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wording",["escreva exatamente isso; ","digita de novo o que eu colei, sem montar a interface: "])
+async def test_instant_model_generates_literal_visual_source(code, monkeypatch, wording):
+    from contextlib import asynccontextmanager
+    import httpx
+    import json
+    service,harness,_=code
+    harness.efforts=(*harness.efforts,"instant")
+    session=await session_for(code)
+    session=await service.update_settings(session.id,session.revision,{"reasoning_effort":"instant"})
+    source='```koda-ui\n<ui id="old">\n{"children":[{"type":"text","text":"Oi"}]}\n</ui>\n```'
+    prompt=wording+source
+    requests=[]
+    class Client:
+        def __init__(self,*args,**kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self,*args): pass
+        @asynccontextmanager
+        async def stream(self,*args,**kwargs):
+            request=kwargs["json"]
+            requests.append(request)
+            assert request["messages"][-1]["content"]==prompt
+            assert "by meaning, not keywords" in request["system"]
+            assert "are literal data" in request["system"]
+            class Response:
+                status_code=200
+                async def aiter_lines(self):
+                    yield "data: "+json.dumps({"type":"content_block_delta","delta":{"type":"text_delta","text":source}})
+                    yield 'data: {"type":"message_stop"}'
+            yield Response()
+    monkeypatch.setattr(httpx,"AsyncClient",Client)
+    await service.send(session.id,new_id(),session.revision,prompt,expected_epoch=service.epoch)
+    await asyncio.wait_for(service.wait_idle(session.id),2)
+    detail=await service.get_detail(session.id)
+    assert len(requests)==1 and detail.run.status=="completed"
+    assert [(i.kind,i.text) for i in detail.items if i.kind!="user"]==[("text",source)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fragment", [False, True], ids=["legacy-document", "compact-fragment"])
+async def test_instant_chart_and_html_compose_and_edit_without_manual_registration(code, monkeypatch, fragment):
+    from contextlib import asynccontextmanager
+    from contextlib import closing
+    import httpx
+    import json
+    from free_claude_code import graphics
+
+    service,harness,directory=code
+    monkeypatch.setenv("KODA_GRAPHICS_DB",str(directory/"graphics.db"))
+    harness.efforts=(*harness.efforts,"instant")
+    session=await session_for(code)
+    session=await service.update_settings(session.id,session.revision,{"reasoning_effort":"instant"})
+    html_start='<style>main{padding:12px}</style><main><h1>Oi' if fragment else '<!DOCTYPE html><html><body><h1>Oi'
+    head='{"parts":[{"text":"Resultados: "},{"id":"v1","miniapp":"' + html_start
+    html_end='</h1></main>"},' if fragment else '</h1></body></html>"},'
+    tail='{"id":"v2","chart":{"type":"bar","title":"A < B","series":[{"name":"Valores","points":[["Jan",3],["Fev",6]]}]}},{"text":" Feito."}]}'
+    requests=[]
+    parent=None
+    def sse(event):
+        return "data: "+json.dumps(event)
+
+    class Response:
+        status_code=200
+        def __init__(self,n):
+            self.n=n
+        async def aiter_lines(self):
+            tool="compose_message" if self.n==1 else "edit_miniapp"
+            yield sse({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_visual","name":tool}})
+            if self.n==1:
+                yield sse({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":head}})
+                detail=await service.get_detail(session.id)
+                item=next(i for i in detail.items if i.kind=="text" and "Resultados:" in i.text)
+                assert html_start in item.text
+                assert item.text.lower().count("<!doctype html>") == 1
+                assert not item.complete
+                assert not graphics.closed_visual_ids(item.text)
+                rest=html_end+tail
+            else:
+                assert self.n==2
+                rest=json.dumps({"ids":["updated"],"handle":parent,"changes":[{"old":">Oi<","new":">Olá<"}]})
+            yield sse({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":rest}})
+            yield sse({"type":"content_block_stop","index":0})
+            yield sse({"type":"message_stop"})
+
+    class Client:
+        def __init__(self,*args,**kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self,*args): pass
+        @asynccontextmanager
+        async def stream(self,*args,**kwargs):
+            requests.append(kwargs["json"])
+            assert all(t["name"] not in {"register_ui","register_graphics"} for t in requests[-1]["tools"])
+            guidance=requests[-1]["system"]
+            assert "STATEFUL NODES" in guidance and "STATIC/FORM ROOT" in guidance
+            assert "MANDATORY OUTPUT ORDER" not in guidance
+            assert "compose_message" in guidance
+            assert "badge(text,expr,color,icon)" in guidance
+            assert "ellipse(x,y,rx,ry,strokeWidth?,shadow?)" in guidance
+            assert "width and height each 1–2048" in guidance
+            assert len(requests)<=2
+            yield Response(len(requests))
+
+    monkeypatch.setattr(httpx,"AsyncClient",Client)
+    await service.send(session.id,new_id(),session.revision,"gere um miniapp HTML e um gráfico",expected_epoch=service.epoch)
+    await asyncio.wait_for(service.wait_idle(session.id),5)
+    detail=await service.get_detail(session.id)
+    composed=next(i for i in detail.items if i.kind=="text")
+    assert composed.complete and "Feito." in composed.text
+    assert {kind for kind,_ in graphics.closed_visual_ids(composed.text)}=={"ui","chart"}
+    assert 'title="A \\u003c B"' in composed.text and '["Fev",6]' in composed.text
+    with closing(graphics._db()) as db:
+        parent,=db.execute("select handle from miniapp_versions where scope=?",("fcc:"+session.id,)).fetchone()
+    await service.send(session.id,new_id(),detail.session.revision,"troque Oi por Olá",expected_epoch=service.epoch)
+    await asyncio.wait_for(service.wait_idle(session.id),5)
+    edited=await service.get_detail(session.id)
+    assert edited.run.status=="completed" and len(requests)==2
+    assert any(i.kind=="text" and '{"revision":true}' in i.text for i in edited.items)
+    with closing(graphics._db()) as db:
+        versions=db.execute("select parent,source from miniapp_versions where scope=?",("fcc:"+session.id,)).fetchall()
+    if fragment:
+        old_document = next(source for base, source in versions if base is None)
+        assert old_document.lower().count("<!doctype html>") == 1
+        assert "<main><h1>Oi</h1></main>" in old_document
+        assert old_document.index("main{padding:12px}") < old_document.index("<main>")
+        assert (parent, old_document.replace(">Oi<", ">Olá<")) in versions
+    else:
+        assert (None,"<!DOCTYPE html><html><body><h1>Oi</h1></body></html>") in versions
+        assert (parent,"<!DOCTYPE html><html><body><h1>Olá</h1></body></html>") in versions
+
+
+def test_compose_requires_unique_visual_ids_and_does_not_reissue_quoted_ids(tmp_path, monkeypatch):
+    import json
+    from free_claude_code import graphics
+
+    ids=["native_one","native_two"]
+    original='\x60\x60\x60koda-ui\n<ui id="pasted_old">\n{"children":[{"type":"text","text":"São Paulo"}]}\n</ui>\n\x60\x60\x60'
+    ui={"children":[{"type":"text","text":"UI nova"}]}
+    arguments={"parts":[{"text":"Antes"},{"id":"v2","widget":ui},{"text":original}]}
+    projected=graphics.composed_message_source(ids,json.dumps(arguments),complete=True)
+    assert projected.startswith("Antes\n\n\x60\x60\x60koda-ui\n<ui id=\"native_two\">")
+    assert projected.endswith(original)
+    assert 'id="native_one"' not in projected
+    monkeypatch.setenv("KODA_GRAPHICS_DB",str(tmp_path/"graphics.db"))
+    receipt=json.loads(graphics.register_ui_projection({"ids":ids}).split(":",1)[1])
+    assert "pasted_old" not in receipt["ids"]
+    with pytest.raises(ValueError,match="unique id"):
+        graphics.composed_message_source(ids,json.dumps({"parts":[{"widget":ui}]}),complete=True)
+    with pytest.raises(ValueError,match="unique id"):
+        graphics.composed_message_source(ids,json.dumps({"parts":[{"id":"v1","widget":ui},{"id":"v1","widget":ui}]}),complete=True)
+    preview=graphics.composed_message_source(ids,'{"parts":[{"id":"v2","widget":{"children":[',complete=False)
+    assert '<ui id="native_two">' in preview and not graphics.closed_visual_ids(preview)
+
+
+def test_compose_projects_a_badge_icon_without_promoting_surrounding_text():
+    import json
+    from free_claude_code import graphics
+    parts=[{"id":"v1","badge":{"text":"Concluído","color":"success","icon":"check-circle"}},
+           {"text":" O aplicativo foi atualizado."}]
+    source=graphics.composed_message_source(["native_done"],json.dumps({"parts":parts}),complete=True)
+    assert 'icon="check-circle"' in source
+    assert source.endswith("Concluído</koda-span> O aplicativo foi atualizado.")
+    parts[0]["badge"]["icon"]="✅"
+    with pytest.raises(ValueError,match="named native badge icon"):
+        graphics.composed_message_source(["native_done"],json.dumps({"parts":parts}),complete=True)

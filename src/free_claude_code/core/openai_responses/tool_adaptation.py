@@ -59,7 +59,7 @@ class ResponsesToolAdapter:
         self, request: OpenAIResponsesRequest, policy: ResponsesToolPolicy
     ) -> None:
         self.original = request
-        self.request = request.model_copy(deep=True)
+        self.request = request if policy == ResponsesToolPolicy() else request.model_copy(deep=True)
         self._policy = policy
         self._identities: dict[tuple[str | None, str], ResponsesToolIdentity] = {}
         self._wire_names: dict[ResponsesToolIdentity, str] = {}

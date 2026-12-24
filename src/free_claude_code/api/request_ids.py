@@ -1,6 +1,7 @@
 """Ingress-owned HTTP request correlation."""
 
 import uuid
+from time import monotonic
 
 from fastapi import Request, Response
 from loguru import logger
@@ -8,6 +9,8 @@ from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from free_claude_code.core.trace import extract_claude_session_id_from_headers
+
+from .proxy_paths import normalize_session_proxy_path
 
 REQUEST_ID_HEADER = "request-id"
 OPENAI_REQUEST_ID_HEADER = "x-request-id"
@@ -40,9 +43,19 @@ class RequestCorrelationMiddleware:
         path = scope.get("path", "")
         request_headers = Headers(scope=scope)
         claude_sid = extract_claude_session_id_from_headers(request_headers)
+        observe_code = path.startswith("/admin/api/code/") and path != "/admin/api/code/events"
+        started = monotonic()
+
+        async def receive_observed() -> Message:
+            message = await receive()
+            if observe_code and message["type"] == "http.request" and not message.get("more_body", False):
+                logger.bind(event="code.request.body_received", duration_ms=round((monotonic() - started) * 1000, 2)).info("Code request body received")
+            return message
 
         async def send_with_correlation(message: Message) -> None:
             if message["type"] == "http.response.start":
+                if observe_code:
+                    logger.bind(event="code.request.response_started", status_code=message["status"], duration_ms=round((monotonic() - started) * 1000, 2)).info("Code response headers ready")
                 message = dict(message)
                 raw_headers = list(message.get("headers", ()))
                 _set_request_id_headers(
@@ -59,7 +72,9 @@ class RequestCorrelationMiddleware:
             claude_session_id=claude_sid,
             request_id=request_id,
         ):
-            await self._app(scope, receive, send_with_correlation)
+            if observe_code:
+                logger.bind(event="code.request.received").info("Code request received")
+            await self._app(scope, receive_observed, send_with_correlation)
 
 
 def new_request_id() -> str:
@@ -96,5 +111,5 @@ def _set_request_id_headers(
     path: str,
 ) -> None:
     headers[REQUEST_ID_HEADER] = request_id
-    if path in _OPENAI_REQUEST_ID_PATHS:
+    if normalize_session_proxy_path(path) in _OPENAI_REQUEST_ID_PATHS:
         headers[OPENAI_REQUEST_ID_HEADER] = request_id

@@ -117,8 +117,9 @@ async def test_auth_manager_refreshes_atomically_without_exposing_tokens(
     assert "refresh_secret" not in safe_status
     assert refreshed_access not in safe_status
     saved = json.loads(credential_path.read_text(encoding="utf-8"))
-    assert saved["credentials"]["access_token"] == refreshed_access
-    assert "email" not in saved["credentials"]
+    assert saved["version"] == 2 and len(saved["accounts"]) == 1
+    assert saved["accounts"][0]["access_token"] == refreshed_access
+    assert "email" not in saved["accounts"][0]
     if os.name != "nt":
         assert stat.S_IMODE(credential_path.parent.stat().st_mode) == 0o700
         assert stat.S_IMODE(credential_path.stat().st_mode) == 0o600
@@ -506,3 +507,104 @@ async def test_close_waits_for_pending_login_resource_cleanup(
     with pytest.raises(OpenAIReconnectRequired, match="shutting down"):
         await manager.access()
     await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_shared_workspace_logins_do_not_overwrite_each_other(tmp_path):
+    def load():
+        return OpenAIAuthManager(
+            credential_path=tmp_path / "auth.json", lock_path=tmp_path / "auth.lock"
+        )
+
+    manager = load()
+    for workspace, user in [("personal", "a"), ("team", "b"), ("team", "c"), ("team", "b")]:
+        claims = {"chatgpt_account_id": workspace, "chatgpt_user_id": user}
+        credentials = openai_auth._Credentials.from_tokens(
+            access_token=_jwt({"https://api.openai.com/auth": claims, "exp": 4102444800}),
+            refresh_token="fake", id_token=_jwt({"email": user + "@example.org"}),
+        )
+        manager._exchange_code = AsyncMock(return_value=credentials)
+        await manager._complete_login(asyncio.sleep(0))
+    await manager.close()
+    manager = load()
+    try:
+        status = manager.status()
+        assert len(status.accounts) == 3
+        assert status.email == "b@example.org"
+        for row in status.accounts[1:]:
+            selected = await manager.select_account(row["account_id"])
+            assert selected.email == row["email"]
+            assert (await manager.access()).account_id == "team"
+    finally:
+        await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_rotation_tracks_members_and_respects_cooldowns(tmp_path, monkeypatch):
+    from free_claude_code.providers.openai_codex import endpoint as endpoint_module
+    from free_claude_code.providers.openai_codex.endpoint import CodexEndpointContext
+
+    # Exhausted accounts normally make the context wait for a cooldown to end.
+    monkeypatch.setattr(endpoint_module, "_MAX_RATE_LIMIT_WAIT_SECONDS", 0.0)
+
+    path = tmp_path / "accounts.json"
+    base = _credential_document(expires_at=4102444800)["credentials"]
+    accounts = [
+        dict(base, local_id=str(i), access_token=f"fake-{i}", email=f"{i}@example.org",
+             account_id="shared" if i < 4 else "other")
+        for i in range(5)
+    ]
+    path.write_text(json.dumps(dict(version=2, accounts=accounts, active_account_id="0")))
+    manager = OpenAIAuthManager(credential_path=path, lock_path=tmp_path / "lock")
+    try:
+        context = CodexEndpointContext(manager, base_url="https://example.org", headers={})
+        for i in range(5):
+            endpoint = await context.endpoint()
+            assert endpoint.headers["ChatGPT-Account-ID"] == accounts[i]["account_id"]
+            assert endpoint.headers["Authorization"] == f"Bearer fake-{i}"
+            assert await context.rotate_on_rate_limit() == (i < 4)
+        assert await manager.rotate_on_rate_limit("4") is None
+    finally:
+        await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_quota_resume_waits_for_confirmed_available_account(tmp_path):
+    import time
+    path = tmp_path / "accounts.json"
+    base = _credential_document(expires_at=4102444800)["credentials"]
+    accounts = [
+        dict(base, local_id=str(i), access_token=f"fake-{i}",
+             email=f"{i}@example.org", account_id=f"account-{i}")
+        for i in range(2)
+    ]
+    path.write_text(json.dumps(dict(version=2, accounts=accounts, active_account_id="0")))
+    probes = []
+    available = False
+
+    def reply(request):
+        probes.append(request.headers["ChatGPT-Account-ID"])
+        assert request.method == "GET"
+        ready = available and probes[-1] == "account-1"
+        return httpx.Response(200, json={"rate_limit": {
+            "allowed": ready, "limit_reached": not ready,
+            "primary_window": {"used_percent": 20 if ready else 100,
+                               "reset_at": int(time.time()) + 3600},
+            "secondary_window": {"used_percent": 10, "reset_at": int(time.time()) + 7200},
+        }})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
+        manager = OpenAIAuthManager(credential_path=path, lock_path=tmp_path/"lock", client=client)
+        try:
+            assert await manager.quota_resume_delay() == 60.0
+            assert probes == ["account-0", "account-1"]
+            assert await manager.quota_resume_delay() == 60.0
+            assert len(probes) == 2  # no probing during server cooldown
+            available = True
+            manager._cooldowns["1"] = time.time() - 1  # simulate legitimate reset
+            assert await manager.quota_resume_delay() is None
+            assert probes[-1] == "account-1"
+            assert manager.status().active_account_id == "1"
+            assert manager._cooldowns["0"] > time.time()
+        finally:
+            await manager.close()

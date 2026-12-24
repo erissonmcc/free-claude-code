@@ -20,7 +20,7 @@ from free_claude_code.application.connected_accounts import (
     ConnectedAccountLoginMode,
 )
 from free_claude_code.application.errors import ApplicationError
-from free_claude_code.application.model_catalog import read_model_catalog
+from free_claude_code.application.model_catalog import read_model_catalog, visible_model_catalog
 from free_claude_code.application.model_metadata import ProviderModelRefreshResult
 from free_claude_code.config.admin.custom_providers import CustomProviderMutation
 from free_claude_code.config.admin.manifest import FIELD_BY_KEY
@@ -36,6 +36,7 @@ from .admin_security import (
     ADMIN_SESSION_MAX_AGE,
     is_admin_authenticated,
     is_valid_admin_token,
+    require_local_account_usage_admin,
     require_loopback_admin,
 )
 from .dependencies import get_services
@@ -252,6 +253,14 @@ async def test_provider(
     return await services.admin.test_provider(provider_id)
 
 
+@router.get("/admin/api/providers/openai/usage-accounts")
+async def openai_usage_accounts(
+    request: Request, services: ApiServices = Depends(get_services)
+):
+    require_local_account_usage_admin(request)
+    return await _integration_response(services.admin.openai_usage_accounts)
+
+
 @router.get("/admin/api/providers/{provider_id}/auth")
 async def connected_account_status(
     provider_id: str,
@@ -302,15 +311,42 @@ async def cancel_connected_account_login(
     return _no_store(status.as_dict())
 
 
-@router.delete("/admin/api/providers/{provider_id}/auth")
-async def disconnect_connected_account(
+class ConnectedAccountSelectPayload(BaseModel):
+    account_id: str
+
+
+@router.post("/admin/api/providers/{provider_id}/auth/select")
+async def select_connected_account(
     provider_id: str,
+    payload: ConnectedAccountSelectPayload,
     request: Request,
     services: ApiServices = Depends(get_services),
 ):
     require_loopback_admin(request)
     _require_connected_account_provider(provider_id)
-    status = await services.admin.disconnect_connected_account(provider_id)
+    try:
+        status = await services.admin.select_connected_account(
+            provider_id, payload.account_id
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Account not found.") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _no_store(status.as_dict())
+
+
+@router.delete("/admin/api/providers/{provider_id}/auth")
+async def disconnect_connected_account(
+    provider_id: str,
+    request: Request,
+    account_id: str | None = None,
+    services: ApiServices = Depends(get_services),
+):
+    require_loopback_admin(request)
+    _require_connected_account_provider(provider_id)
+    status = await services.admin.disconnect_connected_account(
+        provider_id, account_id=account_id
+    )
     return _no_store(status.as_dict())
 
 
@@ -555,7 +591,8 @@ def _model_options(
     *,
     refresh_result: ProviderModelRefreshResult | None = None,
 ) -> JsonObject:
-    catalog = read_model_catalog(services.requests)
+    settings = services.requests.current_settings()
+    catalog = visible_model_catalog(read_model_catalog(services.requests), settings)
     failed_provider_ids = (
         refresh_result.failed_provider_ids if refresh_result is not None else ()
     )

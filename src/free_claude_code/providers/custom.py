@@ -1,6 +1,7 @@
 """Custom endpoint resource ownership using FCC's existing wire transports."""
 
 from collections.abc import AsyncIterator, Mapping
+from dataclasses import replace
 
 import httpx
 import httpx2
@@ -97,9 +98,11 @@ class CustomProvider(BaseProvider):
         admission: ProviderAdmissionController,
         openai_transport: httpx2.AsyncBaseTransport | None = None,
         messages_transport: httpx.AsyncBaseTransport | None = None,
+        provider_name_override: str | None = None,
     ):
         super().__init__(config)
         self._definition = definition
+        provider_name = provider_name_override or definition.provider_id
         self._admission = admission
         self._snapshot = HttpEndpoint(
             base_url=config.base_url, api_key=config.api_key, headers={}
@@ -140,8 +143,8 @@ class CustomProvider(BaseProvider):
             self._messages = AnthropicMessagesTransport(
                 client=self._http,
                 admission=admission,
-                provider_name=definition.provider_id,
-                replay_scope=definition.provider_id,
+                provider_name=provider_name,
+                replay_scope=provider_name,
                 read_timeout_s=config.http_read_timeout,
                 capabilities=capabilities,
             )
@@ -153,7 +156,7 @@ class CustomProvider(BaseProvider):
             self._sdk = create_chat_client(
                 config,
                 base_url=config.base_url,
-                provider_name=definition.provider_id,
+                provider_name=provider_name,
                 api_key_provider=credential,
             )
             if definition.api_format == "openai_chat":
@@ -178,7 +181,7 @@ class CustomProvider(BaseProvider):
                 self._responses = OpenAIResponsesTransport(
                     client=self._sdk,
                     admission=admission,
-                    provider_name=definition.provider_id,
+                    provider_name=provider_name,
                     read_timeout_s=config.http_read_timeout,
                     log_raw_sse_events=config.log_raw_sse_events,
                     endpoint_transport=openai_transport,
@@ -317,7 +320,13 @@ class CustomProvider(BaseProvider):
 
     async def list_model_infos(self) -> frozenset[ProviderModelInfo]:
         if self._definition.model_ids:
-            return model_infos_from_ids(self._definition.model_ids)
+            models = model_infos_from_ids(self._definition.model_ids)
+            if self._definition.context_window_tokens is not None:
+                return frozenset(
+                    replace(model, context_window_tokens=self._definition.context_window_tokens)
+                    for model in models
+                )
+            return models
         if self._sdk is not None:
             binding = OpenAIRequestClient(self._openai_transport)
             try:

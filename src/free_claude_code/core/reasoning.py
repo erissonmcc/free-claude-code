@@ -30,13 +30,15 @@ class ReasoningEffort(StrEnum):
     MEDIUM = "medium"
     HIGH = "high"
     XHIGH = "xhigh"
+    PERSISTENT = "persistent"
     MAX = "max"
+    ULTRA = "ultra"
 
     @property
-    def budget_tokens(self) -> int:
-        """Return FCC's numeric token budget for this effort."""
+    def budget_tokens(self) -> int | None:
+        """Return FCC's numeric token budget; persistent mode has none."""
 
-        return _EFFORT_BUDGET_TOKENS[self]
+        return _EFFORT_BUDGET_TOKENS.get(self)
 
 
 _EFFORT_BUDGET_TOKENS = {
@@ -46,6 +48,7 @@ _EFFORT_BUDGET_TOKENS = {
     ReasoningEffort.HIGH: 2_048,
     ReasoningEffort.XHIGH: 4_096,
     ReasoningEffort.MAX: 8_192,
+    ReasoningEffort.ULTRA: 16_384,
 }
 
 

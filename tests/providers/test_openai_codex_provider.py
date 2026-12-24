@@ -1,6 +1,10 @@
 import asyncio
 import json
+import os
+import subprocess
+import sys
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -260,6 +264,44 @@ async def test_streamed_authentication_error_has_authentication_status(
 
 
 @pytest.mark.asyncio
+async def test_model_discovery_tracks_installed_codex_upgrades(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    if os.name == "nt":
+        pytest.skip("The temporary CLI uses a POSIX executable script")
+    codex = tmp_path / "codex"
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+
+    def install_version(version: str) -> None:
+        codex.write_text(f"#!{sys.executable}\nprint('codex-cli {version}')\n")
+        codex.chmod(0o755)
+
+    client_versions: list[str | None] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        client_versions.append(request.url.params.get("client_version"))
+        return httpx2.Response(
+            200, json={"models": [{"slug": "gpt-visible", "visibility": "list"}]}
+        )
+
+    provider = OpenAICodexProvider(
+        _config(),
+        auth=_FakeAuth(),
+        admission=immediate_admission(max_attempts=1),
+        transport=httpx2.MockTransport(handler),
+    )
+    try:
+        install_version("0.167.0")
+        await provider.list_model_infos()
+        install_version("0.168.0")
+        await provider.list_model_infos()
+    finally:
+        await provider.cleanup()
+
+    assert client_versions == ["0.167.0", "0.168.0"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "package_version,client_version",
     [
@@ -274,6 +316,10 @@ async def test_streamed_authentication_error_has_authentication_status(
 async def test_model_discovery_formats_package_version_for_upstream(
     monkeypatch: pytest.MonkeyPatch, package_version: str, client_version: str
 ) -> None:
+    def missing_codex(*args, **kwargs):
+        raise FileNotFoundError("codex")
+
+    monkeypatch.setattr(subprocess, "run", missing_codex)
     monkeypatch.setattr(codex_provider_module, "FCC_VERSION", package_version)
     requests: list[httpx2.Request] = []
 
@@ -1205,3 +1251,60 @@ async def test_stream_failure_redacts_credentials_from_customer_diagnostic() -> 
     assert "sk-this-must-never-be-returned" not in exc_info.value.message
     assert "Authorization: <redacted>" in exc_info.value.message
     await provider.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_codex_keeps_thread_cache_across_tool_steps():
+    sent = []
+    def handle(req):
+        sent.append(req)
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, text=_complete_stream("ok"))
+    provider = OpenAICodexProvider(_config(), auth=_FakeAuth(), admission=_admission(), transport=httpx2.MockTransport(handle))
+    key = "01a26c85-eaf9-7ac0-b1f3-2cbf264a2890"
+    try:
+        for text in ["first","second"]:
+            req = OpenAIResponsesRequest(model="gpt-6.2-sol", input=text, instructions="fixed prefix " * 2000, prompt_cache_key=key)
+            await _collect(provider.stream_responses(req, request_headers={"session-id":key, "thread-id":key,"authorization":"bad"}))
+    finally:
+        await provider.cleanup()
+    assert len(sent) == 2
+    for request in sent:
+        assert request.headers.get("session-id") == request.headers.get("thread-id") == key
+        assert request.headers["authorization"] == "Bearer access_1"
+        body = json.loads(request.content)
+        assert body["instructions"] == "fixed prefix " * 2000
+        assert body["prompt_cache_key"] == key
+        assert "prompt_cache_options" not in body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [429, 402, 200])
+async def test_codex_worker_rotates_on_workspace_credits(status: int) -> None:
+    class WorkerAuth(_FakeAuth):
+        async def rotate_on_rate_limit(self, exhausted_account_id, **kwargs):
+            assert exhausted_account_id == "account_1"
+            return OpenAIAccess("access_2", "account_2", False)
+
+    accounts = []
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        accounts.append(request.headers["ChatGPT-Account-ID"])
+        error = {"code": "workspace_out_of_credits", "message": "Your workspace is out of credits."}
+        if len(accounts) == 1 and status != 200:
+            return httpx2.Response(status, json={"error": error})
+        return httpx2.Response(
+            200, headers={"content-type": "text/event-stream"},
+            text=_sse(("error", {"type": "error", **error})) if len(accounts) == 1
+            else _complete_stream("worker finished"),
+        )
+
+    provider = OpenAICodexProvider(
+        _config(), auth=WorkerAuth(), admission=immediate_admission(max_attempts=3),
+        transport=httpx2.MockTransport(handler),
+    )
+    try:
+        events = parse_sse_text(await _collect(provider.stream_responses(_responses_request())))
+        assert accounts == ["account_1", "account_2"]
+        assert [e.event for e in events].count("response.completed") == 1
+        assert not any(e.event in {"response.failed", "error"} for e in events)
+    finally:
+        await provider.cleanup()

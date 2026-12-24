@@ -64,6 +64,12 @@ def current_context_input_estimate() -> int | None:
     return _INPUT_ESTIMATE.get()
 
 
+def clear_context_usage_estimate() -> None:
+    _CACHE_OBSERVATION.set(None)
+    _INPUT_ESTIMATE.set(None)
+    _CONTEXT_USAGE.set(None)
+
+
 def set_context_usage_estimate(
     before: int,
     after: int,

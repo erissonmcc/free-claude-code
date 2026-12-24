@@ -115,6 +115,19 @@ def apply_nim_request_options(
 
     NIM_REASONING.encode(body, reasoning)
 
+    # Nemotron 3 Ultra uses a chat-template switch for explicit reasoning-off.
+    # Its default is thinking-on, so a generic effort name alone can yield
+    # reasoning without any visible output in short requests such as titles.
+    model = str(body.get("model", "")).strip().lower().removeprefix("nvidia_nim/")
+    if (model == "nvidia/nemotron-3-ultra-550b-a55b"
+            and body.get("reasoning_effort") == "none"):
+        body.pop("reasoning_effort", None)
+        template = extra_body.get("chat_template_kwargs")
+        if not isinstance(template, dict):
+            template = {}
+        template["enable_thinking"] = False
+        extra_body["chat_template_kwargs"] = template
+
     _set_extra(extra_body, "top_k", nim.top_k, ignore_value=-1)
     _set_extra(extra_body, "min_p", nim.min_p, ignore_value=0.0)
     _set_extra(

@@ -13,7 +13,9 @@ class ReasoningPreference(StrEnum):
     MEDIUM = "medium"
     HIGH = "high"
     XHIGH = "xhigh"
+    PERSISTENT = "persistent"
     MAX = "max"
+    ULTRA = "ultra"
 
 
 ROOT_REASONING_PREFERENCES = tuple(

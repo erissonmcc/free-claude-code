@@ -516,7 +516,59 @@ async def test_compactor_stops_when_summary_makes_no_progress():
 
 
 @pytest.mark.asyncio
-async def test_compactor_deduplicates_old_tool_results_before_summarizing():
+@pytest.mark.parametrize("first_estimate", [80, 100, 110])
+async def test_compactor_retries_with_one_recent_message_when_summary_is_still_over_budget(first_estimate):
+    groups = tuple(
+        MessageGroup(messages=({"role": "user", "content": f"message-{index}"},))
+        for index in range(5)
+    )
+    messages = tuple(message for group in groups for message in group.messages)
+    request = ContextRequest(
+        provider="openai",
+        model="gpt-6-luna",
+        protocol="messages",
+        messages=messages,
+        input_window_tokens=100,
+        requested_output_tokens=10,
+        groups=groups,
+    )
+
+    class Generator:
+        async def summarize(self, source_groups, *, target_tokens):
+            return StructuredSummary(
+                decisions=(f"summarized {len(source_groups)} groups",)
+            )
+
+    async def estimate(source_groups, summary):
+        if summary is None:
+            return 100
+        return first_estimate if len(source_groups) == 4 else 40
+
+    result = await ContextCompactor(
+        ContextPolicy(
+            max_input_tokens=60,
+            response_reserve_tokens=10,
+            minimum_recent_messages=4,
+        )
+    ).compact(
+        request,
+        groups,
+        estimate_context=estimate,
+        summary_generator=Generator(),
+        checkpoint_store=InMemoryCheckpointStore(),
+        stable_prefix_digest="stable",
+        scope_key="session-over-budget",
+        policy_version="1",
+    )
+
+    assert result.over_budget is False
+    assert result.estimated_after_tokens == 40
+    assert result.groups == (groups[-1],)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("duplicate_estimate", [50, 100, 110])
+async def test_compactor_deduplicates_old_tool_results_before_summarizing(duplicate_estimate):
     groups = (
         MessageGroup(
             messages=(
@@ -566,7 +618,7 @@ async def test_compactor_deduplicates_old_tool_results_before_summarizing():
             for message in group.messages
             if isinstance(message, dict) and message.get("role") == "tool"
         ]
-        return 100 if content.count("repeat") == 2 else 50
+        return 50 if summary is not None else (100 if content.count("repeat") == 2 else duplicate_estimate)
 
     result = await compactor.compact(
         request,
@@ -579,11 +631,11 @@ async def test_compactor_deduplicates_old_tool_results_before_summarizing():
         policy_version="v1",
     )
 
-    assert result.duplicate_tool_outputs_removed == 1
+    assert result.duplicate_tool_outputs_removed == int(duplicate_estimate < 100)
     assert result.estimated_after_tokens == 50
     assert result.over_budget is False
-    assert result.internal_summary_calls == 0
-    assert generator.calls == 0
+    assert result.internal_summary_calls == int(duplicate_estimate >= 100)
+    assert generator.calls == result.internal_summary_calls
     assert result.groups[-1] == groups[-1]
     assert groups[1].messages[1]["content"] == "repeat"
 

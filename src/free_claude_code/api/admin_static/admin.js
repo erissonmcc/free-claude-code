@@ -9,6 +9,8 @@ const state = {
   modelComboboxes: new Set(),
   authPollers: new Map(),
   authStatuses: new Map(),
+  accountQuotas: new Map(),
+  accountQuotaRequests: new Map(),
   providerChecks: new Map(),
   providerId: null,
   customProvider: null,
@@ -653,7 +655,12 @@ function updateProviderCard(provider) {
     settings.setAttribute("aria-controls", "providerDialog");
     actions.appendChild(settings);
   }
-  card.replaceChildren(title, meta, result, actions);
+  const accountsList = oauth ? renderConnectedAccountsList(provider, status) : null;
+  if (accountsList) {
+    card.replaceChildren(title, meta, result, accountsList, actions);
+  } else {
+    card.replaceChildren(title, meta, result, actions);
+  }
   const next = [...grid.children].find((other) => other !== card &&
     connectedAccountName(provider).localeCompare(providerDisplayName(other.dataset.provider), "en", { sensitivity: "base" }) < 0);
   if (card.parentElement !== grid || card.nextElementSibling !== (next || null)) grid.insertBefore(card, next || null);
@@ -829,7 +836,35 @@ function populateConnectedAccountActions(provider, status, actions) {
     return;
   }
   if (status.connected) {
-    actions.appendChild(authButton("Disconnect", () => disconnectConnectedAccount(providerId), "danger-button"));
+    const modes = Array.isArray(status.supported_login_modes) ? status.supported_login_modes : [];
+    const defaultMode = status.default_login_mode;
+    if (status.supports_multi_account && ["browser", "device"].includes(defaultMode) && modes.includes(defaultMode)) {
+      actions.appendChild(
+        authButton(
+          "Add account",
+          (button) => startConnectedAccountLogin(providerId, defaultMode, button),
+          "secondary-button",
+        ),
+      );
+    }
+    const multiCount = Array.isArray(status.accounts) ? status.accounts.length : 0;
+    if (providerId === "openai") {
+      const quotaLoading = state.accountQuotaRequests.has(providerId);
+      const refreshBtn = authButton(
+        quotaLoading ? "Refreshing…" : "Refresh quota",
+        () => refreshAccountQuota(providerId, true),
+        "secondary-button",
+      );
+      if (quotaLoading) refreshBtn.disabled = true;
+      actions.appendChild(refreshBtn);
+    }
+    actions.appendChild(
+      authButton(
+        multiCount > 1 ? "Disconnect all" : "Disconnect",
+        () => disconnectConnectedAccount(providerId),
+        "danger-button",
+      ),
+    );
     return;
   }
   const modes = Array.isArray(status.supported_login_modes) ? status.supported_login_modes : [];
@@ -883,10 +918,13 @@ async function refreshConnectedAccount(provider) {
 
 function updateConnectedAccountCard(provider, status) {
   if (status) void refreshStartup();
-  if (JSON.stringify(state.authStatuses.get(provider.provider_id)) === JSON.stringify(status)) return;
-  state.authStatuses.set(provider.provider_id, status);
-  updateProviderCard(provider);
-  renderProviderDialogActions(provider);
+  const changed = JSON.stringify(state.authStatuses.get(provider.provider_id)) !== JSON.stringify(status);
+  if (changed) {
+    state.authStatuses.set(provider.provider_id, status);
+    updateProviderCard(provider);
+    renderProviderDialogActions(provider);
+  }
+  maybeRefreshAccountQuota(provider, status);
 }
 
 async function startConnectedAccountLogin(providerId, mode, button) {
@@ -935,12 +973,235 @@ async function cancelConnectedAccountLogin(providerId) {
   }
 }
 
-async function disconnectConnectedAccount(providerId) {
+function accountQuotaSignature(status) {
+  if (!status?.connected || !Array.isArray(status.accounts)) return "";
+  return status.accounts.map((account) => account.account_id).sort().join(",");
+}
+
+function maybeRefreshAccountQuota(provider, status) {
+  const providerId = provider.provider_id;
+  if (providerId !== "openai") return;
+  if (!status?.connected) {
+    if (state.accountQuotas.delete(providerId)) updateProviderCard(provider);
+    return;
+  }
+  const signature = accountQuotaSignature(status);
+  const current = state.accountQuotas.get(providerId);
+  if (
+    current &&
+    current.signature === signature &&
+    Date.now() - current.fetchedAt < 30_000
+  ) {
+    return;
+  }
+  void refreshAccountQuota(providerId, false);
+}
+
+async function refreshAccountQuota(providerId, force = false) {
+  if (providerId !== "openai") return;
+  if (state.accountQuotaRequests.has(providerId)) return;
   const provider = connectedAccountDescriptor(providerId);
-  if (!window.confirm(`Disconnect this ${connectedAccountName(provider)} account from FCC?`)) return;
+  const status = state.authStatuses.get(providerId);
+  if (!provider || !status?.connected) return;
+  const signature = accountQuotaSignature(status);
+  const previous = state.accountQuotas.get(providerId);
+  if (
+    !force &&
+    previous?.status === "ready" &&
+    previous.signature === signature &&
+    Date.now() - previous.fetchedAt < 30_000
+  ) {
+    return;
+  }
+  state.accountQuotaRequests.set(providerId, true);
+  if (!previous || previous.signature !== signature) {
+    state.accountQuotas.set(providerId, {
+      status: "loading",
+      accounts: new Map(),
+      fetchedAt: Date.now(),
+      signature,
+    });
+  }
+  updateProviderCard(provider);
+  try {
+    const data = await api("/admin/api/providers/openai/usage-accounts");
+    const accounts = new Map();
+    if (Array.isArray(data?.accounts)) {
+      data.accounts.forEach((entry) => {
+        if (entry?.account_id) accounts.set(entry.account_id, entry.limits || null);
+      });
+    }
+    state.accountQuotas.set(providerId, {
+      status: "ready",
+      accounts,
+      fetchedAt: Date.now(),
+      signature,
+    });
+  } catch (error) {
+    if (previous?.status === "ready" && previous.signature === signature) {
+      state.accountQuotas.set(providerId, { ...previous, error: error.message });
+    } else {
+      state.accountQuotas.set(providerId, {
+        status: "error",
+        accounts: new Map(),
+        fetchedAt: Date.now(),
+        signature,
+        error: error.message,
+      });
+    }
+  } finally {
+    state.accountQuotaRequests.delete(providerId);
+    const latest = connectedAccountDescriptor(providerId);
+    if (latest) updateProviderCard(latest);
+  }
+}
+
+function formatQuotaReset(resetAt) {
+  if (typeof resetAt !== "number" || !Number.isFinite(resetAt) || resetAt <= 0) return "";
+  const date = new Date(resetAt * 1000);
+  const now = new Date();
+  const sameDay = date.toDateString() === now.toDateString();
+  const time = date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  if (sameDay) return `resets ${time}`;
+  const day = date.toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" });
+  return `resets ${day} ${time}`;
+}
+
+function renderQuotaWindow(label, windowData) {
+  if (!windowData || typeof windowData.remaining !== "number") return null;
+  const remaining = Math.max(0, Math.min(100, Math.round(windowData.remaining)));
+  const tone = remaining <= 10 ? "is-error" : remaining <= 30 ? "is-warn" : "is-ok";
+  const wrap = document.createElement("div");
+  wrap.className = "account-quota-window";
+
+  const head = document.createElement("div");
+  head.className = "account-quota-head";
+  const title = document.createElement("span");
+  title.className = "account-quota-label";
+  title.textContent = label;
+  const value = document.createElement("span");
+  value.className = `account-quota-value ${tone}`;
+  value.textContent = `${remaining}% left`;
+  head.append(title, value);
+  const resetText = formatQuotaReset(windowData.reset_at);
+  if (resetText) {
+    const reset = document.createElement("span");
+    reset.className = "account-quota-reset";
+    reset.textContent = resetText;
+    head.appendChild(reset);
+  }
+
+  const track = document.createElement("div");
+  track.className = "account-quota-track";
+  const fill = document.createElement("div");
+  fill.className = `account-quota-fill ${tone}`;
+  fill.style.width = `${remaining}%`;
+  track.appendChild(fill);
+
+  wrap.append(head, track);
+  return wrap;
+}
+
+function renderAccountQuota(providerId, accountId) {
+  if (providerId !== "openai") return null;
+  const quotaState = state.accountQuotas.get(providerId);
+  const container = document.createElement("div");
+  container.className = "account-quota";
+  if (!quotaState || quotaState.status === "loading") {
+    const note = document.createElement("span");
+    note.className = "account-quota-note";
+    note.textContent = "Loading quota…";
+    container.appendChild(note);
+    return container;
+  }
+  const limits = quotaState.accounts.get(accountId);
+  const rows = [
+    renderQuotaWindow("5h", limits?.five_hour),
+    renderQuotaWindow("Weekly", limits?.weekly),
+  ].filter(Boolean);
+  if (!rows.length) {
+    const note = document.createElement("span");
+    note.className = "account-quota-note";
+    note.textContent = quotaState.status === "error" ? "Quota unavailable" : "Quota unavailable";
+    container.appendChild(note);
+    return container;
+  }
+  rows.forEach((row) => container.appendChild(row));
+  return container;
+}
+
+function renderConnectedAccountsList(provider, status) {
+  if (!status?.supports_multi_account || !Array.isArray(status.accounts) || status.accounts.length === 0) {
+    return null;
+  }
+  const list = document.createElement("div");
+  list.className = "connected-accounts-list";
+  status.accounts.forEach((account) => {
+    const item = document.createElement("div");
+    item.className = `connected-account-item${account.active ? " is-active" : ""}`;
+
+    const row = document.createElement("div");
+    row.className = "connected-account-row";
+
+    const label = document.createElement("span");
+    label.className = "connected-account-label";
+    const display = account.email || account.account_id;
+    label.textContent = account.active ? `${display} (Active)` : display;
+    label.title = display;
+
+    const controls = document.createElement("div");
+    controls.className = "connected-account-controls";
+    if (!account.active) {
+      const useBtn = authButton(
+        "Use",
+        () => selectConnectedAccount(provider.provider_id, account.account_id),
+        "secondary-button",
+      );
+      useBtn.classList.add("connected-account-btn");
+      controls.appendChild(useBtn);
+    }
+    const removeBtn = authButton(
+      "×",
+      () => disconnectConnectedAccount(provider.provider_id, account.account_id, display),
+      "danger-button",
+    );
+    removeBtn.title = `Disconnect ${display}`;
+    removeBtn.classList.add("connected-account-btn", "connected-account-remove");
+    controls.appendChild(removeBtn);
+
+    row.append(label, controls);
+    item.appendChild(row);
+    const quota = renderAccountQuota(provider.provider_id, account.account_id);
+    if (quota) item.appendChild(quota);
+    list.appendChild(item);
+  });
+  return list;
+}
+
+async function selectConnectedAccount(providerId, accountId) {
+  const provider = connectedAccountDescriptor(providerId);
+  try {
+    const status = await api(`/admin/api/providers/${providerId}/auth/select`, {
+      method: "POST",
+      body: JSON.stringify({ account_id: accountId }),
+    });
+    updateConnectedAccountCard(provider, status);
+    await hydrateModelOptions();
+  } catch (error) {
+    showMessage(error.message, true);
+  }
+}
+
+async function disconnectConnectedAccount(providerId, accountId = null, label = null) {
+  const provider = connectedAccountDescriptor(providerId);
+  const confirmMessage = accountId
+    ? `Disconnect ${label || accountId} from FCC?`
+    : `Disconnect ${connectedAccountName(provider)} from FCC?`;
+  if (!window.confirm(confirmMessage)) return;
   clearConnectedAccountPoll(providerId);
   try {
-    const status = await api(`/admin/api/providers/${providerId}/auth`, { method: "DELETE" });
+    const query = accountId ? `?account_id=${encodeURIComponent(accountId)}` : "";
+    const status = await api(`/admin/api/providers/${providerId}/auth${query}`, { method: "DELETE" });
     updateConnectedAccountCard(provider, status);
     await hydrateModelOptions();
   } catch (error) {

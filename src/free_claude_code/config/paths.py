@@ -1,5 +1,7 @@
 """Shared filesystem paths for Free Claude Code configuration."""
 
+import json
+import os
 from pathlib import Path
 
 FCC_CONFIG_DIRNAME = ".fcc"
@@ -108,3 +110,32 @@ def openai_auth_lock_path() -> Path:
 def github_copilot_auth_path() -> Path:
     """Return FCC connection state; native Copilot retains credentials."""
     return config_dir_path() / AUTH_DIRNAME / "github_copilot.json"
+
+
+def projects_file_path() -> Path:
+    override = os.environ.get("FCC_PROJECTS_FILE", "").strip()
+    return Path(override).expanduser() if override else config_dir_path() / "projects.json"
+
+
+def linked_project_cwd(session_id: str) -> str | None:
+    """Return the current directory of an explicitly linked project, never by cwd matching."""
+    try:
+        data = json.loads(projects_file_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    projects = data.get("projects", []) if isinstance(data, dict) else []
+    if not isinstance(projects, list):
+        return None
+    for project in projects:
+        if not isinstance(project, dict):
+            continue
+        ids = project.get("session_ids")
+        unlinked = project.get("unlinked_session_ids")
+        cwd = project.get("cwd")
+        if (
+            isinstance(ids, list) and session_id in ids
+            and not (isinstance(unlinked, list) and session_id in unlinked)
+            and isinstance(cwd, str) and cwd.strip()
+        ):
+            return cwd
+    return None

@@ -889,3 +889,18 @@ async def test_generation_lifecycle_traces_contain_minimal_correlation_fields() 
     assert events[1]["reason"] == "test_replace"
     assert events[2]["active_leases"] == 1
     assert events[3]["forced"] is False
+
+
+@pytest.mark.asyncio
+async def test_tokenizer_is_not_started_by_catalog_refresh():
+    manager = ProviderRuntimeManager(_settings("nvidia_nim/one"), runtime_factory=RuntimeFactory())
+    with patch("free_claude_code.runtime.provider_manager.warm_token_estimation", return_value=None) as warm:
+        manager.start_model_list_refresh()
+        await manager.wait_for_catalog()
+        assert manager._encoder_task is None
+        warm.assert_not_called()
+        async with await manager.acquire() as lease:
+            await lease.wait_for_token_estimation()
+            assert manager._encoder_task.result() is None
+            warm.assert_called_once()
+        await manager.close()

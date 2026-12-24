@@ -10,12 +10,14 @@ from free_claude_code.application.model_catalog import (
     ModelCatalog,
     context_window_for_client,
     read_model_catalog,
+    visible_model_catalog,
 )
 from free_claude_code.application.ports import ModelCatalogPort
 from free_claude_code.application.routing import supports_native_messages
 from free_claude_code.config.settings import Settings
 from free_claude_code.core.gateway_model_ids import (
     desktop_model_id,
+    gateway_model_id,
     no_thinking_gateway_model_id,
 )
 from free_claude_code.core.model_capabilities import ModelInputModality
@@ -23,6 +25,7 @@ from free_claude_code.core.model_capabilities import ModelInputModality
 DISCOVERED_MODEL_CREATED_AT = "1970-01-01T00:00:00Z"
 _INFERENCE_IDLE_TIMEOUT_MARGIN_SECONDS = 60
 _REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+_ASTRA_63_EFFORTS = (*_REASONING_EFFORTS, "ultra", "persistent")
 
 
 class ModelCatalogView(StrEnum):
@@ -154,7 +157,7 @@ def build_models_list_response(
     view: ModelCatalogView = ModelCatalogView.CLAUDE,
 ) -> ModelsListResponse:
     """Return the application model inventory in the requested client view."""
-    catalog = read_model_catalog(runtime, settings)
+    catalog = visible_model_catalog(read_model_catalog(runtime, settings), settings)
     if view in {ModelCatalogView.CLAUDE, ModelCatalogView.CLAUDE_DESKTOP}:
         return _build_claude_models_response(
             catalog, desktop=view is ModelCatalogView.CLAUDE_DESKTOP
@@ -200,7 +203,7 @@ def _build_claude_models_response(
         if native or model.supports_reasoning is not False:
             models.append(
                 _discovered_model_response(
-                    desktop_model_id(ref) if desktop else ref,
+                    desktop_model_id(ref) if desktop else gateway_model_id(ref),
                     display_name=ref,
                 )
             )
@@ -266,7 +269,7 @@ def _build_direct_models_response(
                     allows_reasoning if view is ModelCatalogView.RESPONSES else None
                 ),
                 reasoning_efforts=(
-                    _REASONING_EFFORTS
+                    (_ASTRA_63_EFFORTS if model.is_astra_63 else _REASONING_EFFORTS)
                     if view is ModelCatalogView.RESPONSES and allows_reasoning
                     else None
                 ),

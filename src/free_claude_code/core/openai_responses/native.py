@@ -28,12 +28,19 @@ def build_native_responses_request(
 ) -> JsonObject:
     """Build the stateless upstream body without translating Responses input."""
 
-    body = cast(
-        JsonObject,
-        request.model_dump(mode="json", exclude_none=True),
-    )
+    # Avoid recursive Pydantic model_dump(mode="json") over large already-parsed JSON input.
+    body: JsonObject = {
+        key: value
+        for key, value in request.__dict__.items()
+        if value is not None
+    }
+    if request.model_extra:
+        for key, value in request.model_extra.items():
+            if value is not None:
+                body[key] = value
     if isinstance(items := body.get("input"), list):
-        for item in items:
+        patched_items = None
+        for index, item in enumerate(items):
             if not isinstance(item, dict) or item.get("type") not in (
                 "function_call",
                 "custom_tool_call",
@@ -44,8 +51,14 @@ def build_native_responses_request(
                 item_id,
                 kind="custom" if item["type"] == "custom_tool_call" else "function",
             ):
+                if patched_items is None:
+                    patched_items = list(items)
                 # Full calls replay by call_id; incompatible item IDs are optional.
-                del item["id"]
+                copied = dict(item)
+                del copied["id"]
+                patched_items[index] = copied
+        if patched_items is not None:
+            body["input"] = patched_items
     body["model"] = model
     body["stream"] = True
     body["store"] = False
@@ -91,9 +104,11 @@ class NativeResponsesRelay:
                 f"Responses event {event_type!r} arrived after terminal "
                 f"event {self._terminal_type!r}."
             )
-        data = cast(JsonObject, deepcopy(dict(payload)))
+        data = cast(JsonObject, dict(payload))
         response = data.get("response")
         if isinstance(response, dict):
+            response = dict(response)
+            data["response"] = response
             response["model"] = self._public_model
             # SDK models coerce integer timestamps to floats; strict clients
             # require JSON integers. Preserve any actual fractional precision.
@@ -101,7 +116,7 @@ class NativeResponsesRelay:
                 timestamp = response.get(field)
                 if isinstance(timestamp, float) and timestamp.is_integer():
                     response[field] = int(timestamp)
-            self._response = cast(JsonObject, deepcopy(response))
+            self._response = cast(JsonObject, dict(response))
             response_id = response.get("id")
             if isinstance(response_id, str) and response_id:
                 self._response_id = response_id

@@ -1,6 +1,7 @@
 """Single owner for application startup, shutdown, and runtime operations."""
 
 import asyncio
+import httpx
 import inspect
 import logging
 import uuid
@@ -111,6 +112,7 @@ class ApplicationRuntime:
         provider_manager: ProviderRuntimeManager,
         *,
         configuration: ConfigurationService,
+        http_ready: asyncio.Event | None = None,
         transcriber: Transcriber | None,
         code_service: CodeService | None = None,
         database: SQLiteDatabase | None = None,
@@ -141,7 +143,7 @@ class ApplicationRuntime:
         self._connected_accounts_closed = False
         self._lifecycle_lock = asyncio.Lock()
         self._startup_tasks: list[asyncio.Task[None]] = []
-        self._http_ready = asyncio.Event()
+        self._http_ready = http_ready if http_ready is not None else asyncio.Event()
         self._integrations = IntegrationService(
             provider_manager,
             config_lock=self._config_lock,
@@ -444,6 +446,18 @@ class ApplicationRuntime:
     async def disconnect_codex(self) -> JsonObject:
         return await self._integrations.disconnect_codex()
 
+    async def openai_usage_accounts(self) -> JsonObject:
+        manager = self._connected_account("openai")
+        return await getattr(manager, "usage_accounts")()
+
+    async def codex_usage(self) -> JsonObject:
+        manager = self._connected_account("openai")
+        try:
+            return await getattr(manager, "usage_windows")()
+        except (RuntimeError, ValueError, httpx.HTTPError, AttributeError, TypeError) as exc:
+            logger.warning("Codex usage unavailable: {} {}", type(exc).__name__, getattr(getattr(exc, "response", None), "status_code", None))
+            raise ApplicationUnavailableError("Cota indisponível. Confira a conta OpenAI no FCC.") from exc
+
     async def admin_status(self) -> JsonObject:
         values = await self.admin_values()
         settings = self.settings
@@ -569,17 +583,39 @@ class ApplicationRuntime:
 
         return await self._connected_account(provider_id).cancel_login()
 
-    async def disconnect_connected_account(
-        self, provider_id: str
+    async def select_connected_account(
+        self, provider_id: str, account_id: str
     ) -> ConnectedAccountStatus:
-        """Disconnect an account and evict only that provider's models."""
+        """Switch the active account for a multi-account OAuth provider."""
 
-        status = await self._connected_account(provider_id).disconnect()
+        manager = self._connected_account(provider_id)
+        selector = getattr(manager, "select_account", None)
+        if selector is None:
+            raise ValueError("This provider does not support multiple accounts.")
+        status = await selector(account_id)
         await self.provider_manager.connected_provider_changed(
-            provider_id, connected=False
+            provider_id, connected=status.connected
         )
         self._connected_account_revisions[provider_id] = status.revision
-        return status
+        model_count = len(self.provider_manager.cached_model_ids().get(provider_id, ()))
+        return replace(status, model_count=model_count)
+
+    async def disconnect_connected_account(
+        self, provider_id: str, account_id: str | None = None
+    ) -> ConnectedAccountStatus:
+        """Disconnect one or all accounts and update provider availability."""
+
+        manager = self._connected_account(provider_id)
+        if account_id is not None:
+            status = await manager.disconnect(account_id=account_id)
+        else:
+            status = await manager.disconnect()
+        await self.provider_manager.connected_provider_changed(
+            provider_id, connected=status.connected
+        )
+        self._connected_account_revisions[provider_id] = status.revision
+        model_count = len(self.provider_manager.cached_model_ids().get(provider_id, ()))
+        return replace(status, model_count=model_count)
 
     def _signal_restart(self) -> bool:
         """Invoke a synchronous signal; failure leaves the saved change pending."""

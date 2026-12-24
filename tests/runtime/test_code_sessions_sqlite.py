@@ -21,6 +21,7 @@ from free_claude_code.application.code_sessions.models import (
 from free_claude_code.runtime import code_sessions_sqlite as code_store_module
 from free_claude_code.runtime.code_sessions_sqlite import SQLiteCodeStore
 from free_claude_code.runtime.sqlite_database import SQLiteDatabase
+from free_claude_code.runtime.sqlite_migrations import MIGRATIONS
 
 
 @pytest.mark.asyncio
@@ -523,17 +524,17 @@ async def test_context_usage_progress_and_settings_use_existing_session_writes(
 @pytest.mark.asyncio
 async def test_mode_is_guarded_by_sqlite_busy_and_run_immutability(store):
     session, run = await _admit(store, await _session(store))
-    with pytest.raises(CodeConflictError):
-        await store.update_settings(
-            session.model_copy(
-                update={"mode": "full_access", "revision": session.revision + 1}
-            ),
-            session.revision,
-        )
+    updated = await store.update_settings(
+        session.model_copy(
+            update={"mode": "full_access", "revision": session.revision + 1}
+        ),
+        session.revision,
+    )
+    assert updated.mode == "full_access"
     with pytest.raises(CodeConflictError):
         await store.save_progress(
-            session,
-            session.revision,
+            updated,
+            updated.revision,
             run=run.model_copy(update={"mode": "full_access"}),
         )
 
@@ -556,6 +557,12 @@ async def test_version_one_database_gains_mode_without_losing_history(
         connection.execute("ALTER TABLE code_runs DROP COLUMN mode")
         connection.execute("DROP INDEX code_prompts_active")
         drop_messaging_schema(connection)
+        connection.execute("DROP TABLE token_usage_attempts")
+        connection.execute("DROP TABLE vertex_cached_contents")
+        connection.execute("ALTER TABLE code_runs DROP COLUMN active_work_started_at")
+        connection.execute("ALTER TABLE code_runs DROP COLUMN active_work_ms")
+        connection.execute("ALTER TABLE code_sessions DROP COLUMN service_tier")
+        connection.execute("ALTER TABLE code_runs DROP COLUMN previous_native_turn_id")
         connection.execute("PRAGMA user_version = 1")
     for _ in range(2):
         store = SQLiteCodeStore(
@@ -569,7 +576,7 @@ async def test_version_one_database_gains_mode_without_losing_history(
         assert saved_run is not None and saved_run.mode == "config"
         assert await store.items(session.id, None, None) == items
         with closing(sqlite3.connect(tmp_path / "code.db")) as connection:
-            assert connection.execute("PRAGMA user_version").fetchone()[0] == 7
+            assert connection.execute("PRAGMA user_version").fetchone()[0] == MIGRATIONS[-1][0]
             with pytest.raises(sqlite3.IntegrityError):
                 connection.execute("UPDATE code_sessions SET mode = 'unknown'")
             with pytest.raises(sqlite3.IntegrityError):
@@ -592,6 +599,12 @@ async def test_version_two_database_gains_nullable_context_usage(
         connection.execute("ALTER TABLE code_runs DROP COLUMN consumed_tokens")
         connection.execute("DROP INDEX code_prompts_active")
         drop_messaging_schema(connection)
+        connection.execute("DROP TABLE token_usage_attempts")
+        connection.execute("DROP TABLE vertex_cached_contents")
+        connection.execute("ALTER TABLE code_runs DROP COLUMN active_work_started_at")
+        connection.execute("ALTER TABLE code_runs DROP COLUMN active_work_ms")
+        connection.execute("ALTER TABLE code_sessions DROP COLUMN service_tier")
+        connection.execute("ALTER TABLE code_runs DROP COLUMN previous_native_turn_id")
         connection.execute("PRAGMA user_version = 2")
     for _ in range(2):
         store = SQLiteCodeStore(
@@ -600,7 +613,7 @@ async def test_version_two_database_gains_nullable_context_usage(
         await store.start()
         assert (await store.get_session(session.id)).context_used_tokens is None
         with closing(sqlite3.connect(tmp_path / "code.db")) as connection:
-            assert connection.execute("PRAGMA user_version").fetchone()[0] == 7
+            assert connection.execute("PRAGMA user_version").fetchone()[0] == MIGRATIONS[-1][0]
             column = next(
                 row
                 for row in connection.execute("PRAGMA table_info(code_sessions)")
@@ -731,19 +744,16 @@ async def test_prompt_claim_and_settings_are_guarded_in_storage(store):
     settings = session.model_copy(
         update={"model": "provider/other", "revision": session.revision + 1}
     )
-    with pytest.raises(CodeConflictError):
-        await store.update_settings(settings, session.revision)
+    updated = await store.update_settings(settings, session.revision)
+    assert updated.model == "provider/other"
     await store.save_progress(
-        session,
-        session.revision,
+        updated,
+        updated.revision,
         prompts=(
             claimed.model_copy(update={"status": "resolved"}),
             prompts[1].model_copy(update={"status": "expired"}),
         ),
     )
-    assert (
-        await store.update_settings(settings, session.revision)
-    ).model == "provider/other"
     with pytest.raises(CodeConflictError):
         await store.update_settings(
             session.model_copy(update={"title": "stale"}), session.revision
@@ -907,6 +917,12 @@ async def _legacy_prompt_database(store, path):
         connection.execute("ALTER TABLE code_runs DROP COLUMN consumed_tokens")
         connection.execute("ALTER TABLE code_runs DROP COLUMN mode")
         drop_messaging_schema(connection)
+        connection.execute("DROP TABLE token_usage_attempts")
+        connection.execute("DROP TABLE vertex_cached_contents")
+        connection.execute("ALTER TABLE code_runs DROP COLUMN active_work_started_at")
+        connection.execute("ALTER TABLE code_runs DROP COLUMN active_work_ms")
+        connection.execute("ALTER TABLE code_sessions DROP COLUMN service_tier")
+        connection.execute("ALTER TABLE code_runs DROP COLUMN previous_native_turn_id")
         connection.execute("PRAGMA user_version = 0")
         for prompt in prompts:
             connection.execute(
@@ -968,7 +984,7 @@ async def test_legacy_prompts_migrate_once_to_run_ends_without_resequencing(
             )
             assert saved[prompt.id] == expected
         with closing(sqlite3.connect(path)) as connection:
-            assert connection.execute("PRAGMA user_version").fetchone()[0] == 7
+            assert connection.execute("PRAGMA user_version").fetchone()[0] == MIGRATIONS[-1][0]
             assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
             assert any(
                 row[2] == "code_items"
@@ -1062,7 +1078,7 @@ async def test_regenerate_removes_selected_answer_and_future_turns_but_keeps_use
             run=CodeRun(id=f"r{ordinal}",session_id=source.id,text=f"q{ordinal}",model=source.model,ordinal=ordinal,status="completed")
             code_store_module._insert(connection,"code_runs",run)
             for seq,kind in ((1,"user"),(2,"text"),(3,"text")):
-                code_store_module._insert(connection,"code_items",CodeItem(id=f"i{ordinal}-{seq}",session_id=source.id,run_id=run.id,sequence=ordinal*10+seq,kind=kind,text=f"{ordinal}:{seq}",complete=True))
+                code_store_module._insert(connection,"code_items",CodeItem(id=f"i{ordinal}-{seq}",session_id=source.id,run_id=run.id,sequence=ordinal*10+seq,kind=kind,text=f"{ordinal}:{seq}",complete=True,native_turn_id=f"old-turn-{ordinal}",native_item_id=f"old-item-{ordinal}-{seq}"))
     await store.database.run(seed)
     updated=source.model_copy(update={"revision":source.revision+1,"native_thread_id":"before-question"})
     run=await store.regenerate(updated,source.revision,"i2-2","q2 + research")
@@ -1070,6 +1086,78 @@ async def test_regenerate_removes_selected_answer_and_future_turns_but_keeps_use
     assert [item.id for item in await store.items(source.id,None,None)] == ["i1-1","i1-2","i1-3","i2-1"]
     assert [r.id for r in await store.runs(source.id)] == ["r1","r2"]
     assert (await store.get_session(source.id)).native_thread_id == "before-question"
+    retained = await store.get_item(source.id, "i2-1")
+    assert retained.native_turn_id is None and retained.native_item_id is None
+    assert retained.text == "2:1" and retained.complete
+    unchanged = await store.get_item(source.id, "i1-1")
+    assert unchanged.native_turn_id == "old-turn-1" and unchanged.native_item_id == "old-item-1-1"
+    rebound = retained.model_copy(update={"native_turn_id": "new-turn", "native_item_id": "new-user"})
+    await store.save_progress(updated, updated.revision, items=(rebound,))
+    assert (await store.get_item(source.id, retained.id)).native_turn_id == "new-turn"
     with pytest.raises(CodeConflictError):
         await store.regenerate(updated,source.revision,"i1-2","bad")
     assert len(await store.items(source.id,None,None)) == 4
+
+
+@pytest.mark.asyncio
+async def test_list_sessions_orders_by_last_user_message_and_exposes_active_run_status(store):
+    older_msg_newer_update = await store.create(
+        CodeSession(id="s-older-msg", cwd="/work", model="p/m", created_at=100, updated_at=9000)
+    )
+    newer_msg_older_update = await store.create(
+        CodeSession(id="s-newer-msg", cwd="/work", model="p/m", created_at=100, updated_at=2000)
+    )
+    steered_running = await store.create(
+        CodeSession(id="s-steered", cwd="/work", model="p/m", created_at=100, updated_at=1500)
+    )
+
+    def seed(connection):
+        code_store_module._insert(
+            connection,
+            "code_runs",
+            CodeRun(id="r1", session_id=older_msg_newer_update.id, text="hi", model="p/m", ordinal=1, status="completed", created_at=1000, finished_at=9000),
+        )
+        code_store_module._insert(
+            connection,
+            "code_items",
+            CodeItem(id="r1", session_id=older_msg_newer_update.id, run_id="r1", sequence=1, kind="user", text="hi", complete=True, raw={"sent_at": 1000}),
+        )
+        code_store_module._insert(
+            connection,
+            "code_runs",
+            CodeRun(id="r2", session_id=newer_msg_older_update.id, text="hello", model="p/m", ordinal=1, status="completed", created_at=2000, finished_at=2050),
+        )
+        code_store_module._insert(
+            connection,
+            "code_items",
+            CodeItem(id="r2", session_id=newer_msg_older_update.id, run_id="r2", sequence=1, kind="user", text="hello", complete=True, raw={"sent_at": 2000}),
+        )
+        code_store_module._insert(
+            connection,
+            "code_runs",
+            CodeRun(id="r3", session_id=steered_running.id, text="start", model="p/m", ordinal=1, status="running", created_at=1500),
+        )
+        code_store_module._insert(
+            connection,
+            "code_items",
+            CodeItem(id="r3", session_id=steered_running.id, run_id="r3", sequence=1, kind="user", text="start", complete=True, raw={"sent_at": 1500}),
+        )
+        code_store_module._insert(
+            connection,
+            "code_items",
+            CodeItem(id="steer-1", session_id=steered_running.id, run_id="r3", sequence=2, kind="user", text="more", complete=True, raw={"sent_at": 5000}),
+        )
+
+    await store.database.run(seed)
+
+    page1 = await store.list_sessions(None, 2)
+    assert [s.id for s in page1.sessions] == ["s-steered", "s-newer-msg"]
+    assert page1.last_user_message_at == {"s-steered": 5000, "s-newer-msg": 2000}
+    assert page1.active_run_statuses == {"s-steered": "running"}
+    assert page1.next_cursor == (2000, "s-newer-msg")
+
+    page2 = await store.list_sessions(page1.next_cursor, 2)
+    assert [s.id for s in page2.sessions] == ["s-older-msg"]
+    assert page2.last_user_message_at == {"s-older-msg": 1000}
+    assert page2.active_run_statuses == {}
+    assert page2.next_cursor is None

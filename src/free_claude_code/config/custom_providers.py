@@ -44,6 +44,8 @@ class CustomProviderDefinition(BaseModel):
         "disabled", "reasoning_content", "reasoning", "think_tags"
     ] = "disabled"
     model_ids: tuple[str, ...] = ()
+    # Optional advertised window for explicitly configured custom-model IDs.
+    context_window_tokens: int | None = Field(default=None, gt=0)
 
     @field_validator("display_name", mode="before")
     @classmethod
@@ -100,6 +102,7 @@ class CustomProviderDefinition(BaseModel):
         return self.model_dump(exclude={"display_name"}) == other.model_dump(
             exclude={"display_name"}
         )
+
 
 
 def decode_custom_providers(value: object) -> object:

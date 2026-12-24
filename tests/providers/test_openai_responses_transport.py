@@ -295,6 +295,33 @@ async def _collect_native(
 
 
 @pytest.mark.asyncio
+async def test_native_astra_preserves_persistent_reasoning_context() -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        assert json.loads(request.content)["reasoning"] == {
+            "effort": "disabled",
+            "context": "all_turns",
+        }
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=_sse(_completed_event()),
+        )
+
+    client = _client(handler)
+    try:
+        await _collect_native(
+            _transport(client),
+            OpenAIResponsesRequest(
+                model="gpt-6.3-astra",
+                input="Reply OK",
+                reasoning={"effort": "disabled", "context": "all_turns"},
+            ),
+        )
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
 async def test_default_transport_keeps_native_tool_capabilities() -> None:
     tools = [
         {
@@ -364,6 +391,66 @@ async def test_openai_responses_marks_only_stable_instruction_prefix_for_explici
         }],
     }
     assert captured[0]["input"][-1] == {"role": "user", "content": "new question"}
+
+
+@pytest.mark.asyncio
+async def test_openai_responses_retries_without_prompt_cache_options_when_model_rejects_it():
+    from free_claude_code.providers.openai_responses.prompt_cache import (
+        clear_unsupported_prompt_cache_models,
+    )
+
+    clear_unsupported_prompt_cache_models()
+    captured = []
+    model = "gpt-6.2-sol"
+
+    def handler(request):
+        payload = json.loads(request.content)
+        captured.append(payload)
+        if "prompt_cache_options" in payload:
+            return httpx2.Response(
+                400,
+                json={
+                    "error": {
+                        "code": "invalid_parameter",
+                        "message": "prompt_cache_options is not supported on this model",
+                        "param": "prompt_cache_options",
+                        "type": "invalid_request_error",
+                    }
+                },
+            )
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=_sse(_completed_event()),
+        )
+
+    client = _client(handler)
+    transport = _transport(client, provider_name="OpenAI")
+    instructions = "stable reference " * 1200
+    try:
+        await _collect_native(
+            transport,
+            OpenAIResponsesRequest(
+                model=model, instructions=instructions, input="first question"
+            ),
+        )
+        await _collect_native(
+            transport,
+            OpenAIResponsesRequest(
+                model=model, instructions=instructions, input="second question"
+            ),
+        )
+    finally:
+        clear_unsupported_prompt_cache_models()
+        await client.close()
+
+    assert len(captured) == 3
+    assert "prompt_cache_options" in captured[0]
+    assert "prompt_cache_options" not in captured[1]
+    assert captured[1]["instructions"] == instructions
+    # Second request remembers the model is unsupported and skips prompt_cache_options immediately.
+    assert "prompt_cache_options" not in captured[2]
+    assert captured[2]["instructions"] == instructions
 
 
 @pytest.mark.asyncio

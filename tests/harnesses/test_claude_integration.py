@@ -170,7 +170,7 @@ def test_connect_merges_jsonc_and_disconnect_preserves_unrelated_values(tmp_path
         "value": TOKEN,
         "extra": "keep",
     }
-    assert entries["CLAUDE_CODE_AUTO_COMPACT_WINDOW"]["value"] == "190000"
+    assert entries["CLAUDE_CODE_AUTO_COMPACT_WINDOW"]["value"] == "450000"
     assert entries["CLAUDE_CODE_DISABLE_ADVISOR_TOOL"]["value"] == "1"
     assert entries["CLAUDE_CODE_AUTO_MODE_SERVER"]["value"] == "0"
     assert "//" not in path.read_text().replace("http://", "")

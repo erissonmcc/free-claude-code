@@ -17,6 +17,7 @@ dependencies = [
     "uvicorn>=0.54.0",
     "httpx[socks]>=0.28.1",
     "httpx2[socks]>=2.7.0,<3",
+    "h2>=4.1.0,<5",
     "markdown-it-py>=4.2.0",
     "pydantic>=2.13.5",
     "python-dotenv>=1.2.2",

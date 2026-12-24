@@ -372,16 +372,29 @@ async def test_attachment_upload_rejects_symlinked_session_directory(code_api):
 
 
 @pytest.mark.asyncio
-async def test_turn_rejects_more_than_five_attachments(code_api):
-    client, code, harness, _, _ = code_api
+async def test_turn_accepts_more_than_five_image_attachments_in_order(code_api):
+    client, code, harness, folder, _ = code_api
     session = await create_session(code_api)
+    attachment_ids = []
+    for index in range(6):
+        upload = await client.post(
+            f"/admin/api/code/sessions/{session['id']}/attachments",
+            files={"file": (f"sheet-{index + 1}.jpg", b"image contents", "image/jpeg")},
+        )
+        assert upload.status_code == 201
+        attachment_ids.append(upload.json()["attachment_id"])
     response = await client.post(
         f"/admin/api/code/sessions/{session['id']}/turns",
         json={"operation_id": str(uuid.uuid4()), "expected_revision": session["revision"],
-              "expected_epoch": code.epoch, "text": "Read", "attachment_ids": [str(uuid.uuid4()) for _ in range(6)]},
+              "expected_epoch": code.epoch, "text": "Read", "attachment_ids": attachment_ids},
     )
-    assert response.status_code == 422
-    assert harness.connections == []
+    assert response.status_code == 202
+    await harness.started.wait()
+    prompt = harness.connections[0].inputs[0][1]
+    assert prompt.splitlines()[3:] == [
+        str(folder / "attachments" / session["id"] / f"{attachment_id}.jpg")
+        for attachment_id in attachment_ids
+    ]
 
 
 @pytest.mark.asyncio
@@ -825,3 +838,582 @@ async def test_regenerate_route_passes_selected_answer_and_search_mode(code_api,
         response=await client.post('/admin/api/code/sessions/source/regenerate',json={'item_id':'selected','expected_revision':3,'search':search})
         assert response.status_code == 202
         method.assert_awaited_with('source','selected',3,search)
+
+
+@pytest.mark.asyncio
+async def test_edit_rewinds_history_and_supports_image_attachments(code_api):
+    client, code, harness, folder, _ = code_api
+    session = await create_session(code_api)
+    path = f"/admin/api/code/sessions/{session['id']}"
+    ids = []
+    for filename in ("original.jpg", "new.jpg"):
+        response = await client.post(
+            path + "/attachments", files={"file": (filename, b"image contents", "image/jpeg")},
+        )
+        assert response.status_code == 201
+        ids.append(response.json()["attachment_id"])
+
+    async def send(text, attachments=()):
+        harness.started.clear()
+        response = await client.post(path + "/turns", json={
+            "operation_id": str(uuid.uuid4()), "expected_revision": session["revision"],
+            "expected_epoch": code.epoch, "text": text, "attachment_ids": list(attachments),
+        })
+        assert response.status_code == 202
+        await asyncio.wait_for(harness.started.wait(), 3)
+        return response.json()["id"]
+
+    async def finish(connection_index, turn):
+        await harness.connections[connection_index].finish(f"turn-{turn}")
+        await code.wait_idle(session["id"])
+        detail = (await client.get(path)).json()
+        session.update(detail["session"])
+
+    await send("preceding turn")
+    await finish(0, 1)
+    target_id = await send("original target", ids[:1])
+    await finish(0, 2)
+    later_id = await send("later turn")
+    await finish(0, 3)
+
+    async def edit(item_id, **fields):
+        harness.started.clear()
+        response = await client.post(path + "/regenerate", json={
+            "item_id": item_id, "expected_revision": session["revision"], **fields,
+        })
+        assert response.status_code == 202, response.text
+        await asyncio.wait_for(harness.started.wait(), 3)
+        detail = (await client.get(path, params={"include_item_ids": later_id})).json()
+        assert target_id not in [item["id"] for item in detail["items"]]
+        assert later_id not in [item["id"] for item in detail["items"]]
+        return response.json()["id"], detail
+
+    session_id = session["id"]
+    attachment_paths = [str(folder / "attachments" / session_id / f"{aid}.jpg") for aid in ids]
+    replacement_id, detail = await edit(target_id, edited_text="replacement", attachment_ids=ids[1:])
+    assert [item["text"] for item in detail["items"] if item["kind"] == "user"] == [
+        "preceding turn", "replacement",
+    ]
+    connection = harness.connections[1]
+    prompt = connection.inputs[-1][1]
+    assert "preceding turn" in prompt
+    assert "original target" not in prompt and "later turn" not in prompt
+    assert prompt.splitlines()[-2:] == attachment_paths
+    await finish(1, 4)
+    _, detail = await edit(
+        replacement_id, edited_text="", attachment_ids=ids[1:], keep_existing_attachments=False,
+    )
+    assert harness.connections[2].inputs[-1][1].splitlines()[-1] == attachment_paths[1]
+    assert attachment_paths[0] not in harness.connections[2].inputs[-1][1]
+    assert [item["text"] for item in detail["items"] if item["kind"] == "user"] == [
+        "preceding turn", "",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_tool_group_summary_mcp_action_returns_action_name_and_validated_icon(code_api, monkeypatch):
+    from free_claude_code.api import code_sessions_routes
+
+    code_sessions_routes._TOOL_GROUP_SUMMARY_CACHE.clear()
+    captured_requests = []
+
+    class FakeResponse:
+        status_code = 200
+
+        def __init__(self, text):
+            self._text = text
+
+        def json(self):
+            return {"content": [{"type": "text", "text": self._text}]}
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json=None, headers=None):
+            captured_requests.append(json)
+            if "update_env_vars" in json["messages"][0]["content"]:
+                return FakeResponse('{"summary": "Variáveis de ambiente atualizadas", "icon": "sliders"}')
+            return FakeResponse('{"summary": "Credencial criada", "icon": "invalid_icon"}')
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+    client, _, _, _, _ = code_api
+
+    resp = await client.post(
+        "/admin/api/code/tool-group-summary",
+        json={"cache_key": "mcp-action:update_env_vars", "tools": ["update_env_vars"]},
+    )
+    assert resp.status_code == 200
+    assert resp.json() == {"summary": "Variáveis de ambiente atualizadas", "icon": "sliders"}
+    assert "icon" in captured_requests[0]["system"]
+
+    # Cached second call does not hit upstream LLM again
+    cached_resp = await client.post(
+        "/admin/api/code/tool-group-summary",
+        json={"cache_key": "mcp-action:update_env_vars", "tools": ["update_env_vars"]},
+    )
+    assert cached_resp.status_code == 200
+    assert cached_resp.json() == {"summary": "Variáveis de ambiente atualizadas", "icon": "sliders"}
+    assert len(captured_requests) == 1
+
+    # Unknown icon from LLM falls back safely to "globe"
+    fallback_resp = await client.post(
+        "/admin/api/code/tool-group-summary",
+        json={"cache_key": "mcp-action:create_cred", "tools": ["create_cred"]},
+    )
+    assert fallback_resp.status_code == 200
+    assert fallback_resp.json() == {"summary": "Credencial criada", "icon": "globe"}
+
+
+@pytest.mark.asyncio
+async def test_tool_group_summary_mcp_action_rejects_truncated_or_empty_json_without_caching(code_api, monkeypatch):
+    from free_claude_code.api import code_sessions_routes
+
+    code_sessions_routes._TOOL_GROUP_SUMMARY_CACHE.clear()
+    responses = iter([
+        '{"summary": "Variáveis atualizadas", "icon": "sli',
+        '{"summary": "", "icon": "sliders"}',
+    ])
+    calls = []
+
+    class FakeResponse:
+        status_code = 200
+
+        def __init__(self, text):
+            self._text = text
+
+        def json(self):
+            return {"content": [{"type": "text", "text": self._text}]}
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json=None, headers=None):
+            calls.append(json)
+            return FakeResponse(next(responses))
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+    client, _, _, _, _ = code_api
+
+    trunc = await client.post(
+        "/admin/api/code/tool-group-summary",
+        json={"cache_key": "mcp-action:trunc_tool", "tools": ["trunc_tool"]},
+    )
+    assert trunc.status_code == 200
+    assert trunc.json() == {"summary": "", "icon": "globe"}
+    assert calls[0]["max_tokens"] >= 128
+
+    empty = await client.post(
+        "/admin/api/code/tool-group-summary",
+        json={"cache_key": "mcp-action:empty_tool", "tools": ["empty_tool"]},
+    )
+    assert empty.status_code == 200
+    assert empty.json() == {"summary": "", "icon": "globe"}
+    assert code_sessions_routes._TOOL_GROUP_SUMMARY_CACHE == {}
+
+
+@pytest.mark.asyncio
+async def test_list_sessions_route_includes_last_user_message_at_and_run_state():
+    from free_claude_code.application.code_sessions.models import CodePage, CodeSession
+    from free_claude_code.api import code_sessions_routes
+
+    s1 = CodeSession(id="s1", cwd="/work", model="openai/gpt-5", created_at=100, updated_at=500)
+    s2 = CodeSession(id="s2", cwd="/work", model="openai/gpt-5", created_at=100, updated_at=900)
+
+    class _FakeCode:
+        epoch = "ep-1"
+        cursor = 7
+
+        async def list_sessions(self, cursor, limit, query):
+            return CodePage(
+                sessions=(s1, s2),
+                next_cursor=None,
+                last_user_message_at={"s1": 700, "s2": 300},
+                active_run_statuses={"s1": "running"},
+            )
+
+    class _FakeServices:
+        code = _FakeCode()
+
+    result = await code_sessions_routes.list_sessions(cursor=None, query="", limit=25, services=_FakeServices())
+    assert [s["id"] for s in result["sessions"]] == ["s1", "s2"]
+    assert result["sessions"][0]["last_user_message_at"] == 700
+    assert result["sessions"][0]["active_run_status"] == "running"
+    assert result["sessions"][0]["busy"] is True
+    assert result["sessions"][1]["last_user_message_at"] == 300
+    assert result["sessions"][1]["active_run_status"] is None
+    assert result["sessions"][1]["busy"] is False
+
+
+@pytest.mark.asyncio
+async def test_event_subscription_next_event_timeout_keeps_subscription_alive():
+    from free_claude_code.application.session_events import EventPublisher
+
+    publisher = EventPublisher()
+    sub = publisher.subscribe()
+    assert await sub.next_event(timeout=0.01) is None
+    publisher.publish("run.updated", {"session_id": "s1"})
+    received = await sub.next_event(timeout=0.1)
+    assert received is not None
+    assert received.event == "run.updated"
+    assert received.data["session_id"] == "s1"
+    await sub.aclose()
+
+
+@pytest.mark.asyncio
+async def test_cli_session_visible_only_on_request_until_open(code_api, monkeypatch):
+    from free_claude_code.application.code_sessions import cli_history
+    from free_claude_code.application.code_sessions.models import CodeSession
+
+    client, _, harness, folder, _ = code_api
+    tid = str(uuid.uuid4())
+    sid = cli_history.session_id(tid)
+    session = CodeSession(id=sid, cwd=str(folder), model=harness.model,
+                          native_thread_id=tid, native_may_have_input=True)
+    path = folder / "cli.jsonl"
+    path.write_text('{"type":"event_msg","timestamp":"2026-01-01T00:00:00Z",'
+                    '"payload":{"type":"task_started","turn_id":"turn"}}\n')
+    monkeypatch.setattr(cli_history, "discover", lambda *_: [(session, path)])
+    url = "/admin/api/code/sessions"
+    assert (await client.get(url)).json()["sessions"] == []
+    listed, = (await client.get(url + "?include_cli=true")).json()["sessions"]
+    assert listed["from_cli"] and listed["id"] == sid
+    assert (await client.get(url)).json()["sessions"] == []
+    detail = (await client.get(f"{url}/{sid}")).json()
+    assert detail["session"]["cli_running"] and detail["run"] is None
+    assert "native_thread_id" not in detail["session"]
+
+
+@pytest.mark.asyncio
+async def test_cli_history_pages_to_first_message(code_api, monkeypatch):
+    from free_claude_code.application.code_sessions import cli_history
+    from free_claude_code.application.code_sessions.models import CodeSession
+    import json
+
+    client, _, harness, folder, _ = code_api
+    tid = str(uuid.uuid4())
+    sid = cli_history.session_id(tid)
+    session = CodeSession(id=sid, cwd=str(folder), model=harness.model, native_thread_id=tid)
+    path = folder / "history.jsonl"
+    def line(i):
+        item = dict(type="UserMessage", content=[dict(text=str(i))])
+        payload = dict(type="item_completed", turn_id=str(i // 12), item=item)
+        return json.dumps(dict(type="event_msg", timestamp="2026-01-01T00:00:00Z", payload=payload)) + "\n"
+    path.write_text("".join(map(line, range(407))))
+    monkeypatch.setattr(cli_history, "discover", lambda *_: [(session, path)])
+    url = "/admin/api/code/sessions"
+    await client.get(url + "?include_cli=true")
+    page = (await client.get(f"{url}/{sid}")).json()
+    assert page["next_before"]
+    with path.open("a") as stream:
+        stream.write(line(407))
+    result = []
+    for _ in range(10):
+        result = [v["text"] for v in page["items"]] + result
+        if not page["next_before"]:
+            break
+        page = (await client.get(f"{url}/{sid}/items", params={"before": page["next_before"]})).json()
+    assert result == list(map(str, range(407)))
+
+
+@pytest.mark.asyncio
+async def test_continue_interrupted_codex_without_text(code_api, monkeypatch):
+    client, code, harness, _, _ = code_api
+    session = await create_session(code_api)
+    sid = session["id"]
+    path = f"/admin/api/code/sessions/{sid}/turns"
+    run = await code.send(sid, str(uuid.uuid4()), session["revision"], "initial", expected_epoch=code.epoch)
+    await asyncio.wait_for(harness.started.wait(), 3)
+    await harness.connections[0].finish("turn-1", "interrupted")
+    await code.wait_idle(sid)
+    detail = await code.get_detail(sid)
+    payload = {
+        "operation_id": str(uuid.uuid4()),
+        "expected_revision": detail.session.revision,
+        "expected_epoch": code.epoch,
+        "continue_of": run.id,
+    }
+    assert (await client.post(path, json={**payload, "continue_of": str(uuid.uuid4())})).status_code == 409
+    assert (await client.post(path, json={**payload, "text": "unexpected"})).status_code >= 400
+    assert (await client.post(path, json=payload)).status_code == 202
+    assert [i.text for i in (await code.get_detail(sid)).items if i.kind == "user"] == ["initial"]
+
+    from free_claude_code.api import routes
+    from free_claude_code.core.openai_responses import OpenAIResponsesRequest
+
+    captured = []
+
+    async def capture(services, request_data, **kwargs):
+        captured.append(request_data.input)
+
+    monkeypatch.setattr(routes, "_create_responses_response", capture)
+    def user(text):
+        return {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
+
+    marker = user(
+        "<turn_aborted>\nThe user interrupted the previous turn on purpose. "
+        "Any running unified exec processes may still be running in the background. "
+        "If any tools/commands were aborted, they may have partially executed.\n</turn_aborted>"
+    )
+    original = user("initial")
+    hook = user("<hook_prompt>check work</hook_prompt>")
+    data = OpenAIResponsesRequest(model="test", input=[original, marker, hook])
+    request = httpx.Request("POST", "http://localhost/")
+    services = code_api[4].state.services
+    monkeypatch.setattr(routes, "get_request_id", lambda request: "test")
+    await routes.create_session_response(sid, request, data, services)
+    await routes.create_session_response("another-session", request, data, services)
+    assert captured == [[original, hook], [original, marker, hook]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["interrupted", "failed"])
+async def test_continue_linked_turn_without_cli_end_event(code_api, monkeypatch, status):
+    import json
+    from free_claude_code.application.code_sessions import cli_history
+    from free_claude_code.application.code_sessions.models import CodeSession
+
+    client, code, harness, folder, _ = code_api
+    tid = str(uuid.uuid4())
+    sid = cli_history.session_id(tid)
+    session = CodeSession(id=sid, cwd=str(folder), model=harness.model, native_thread_id=tid)
+    path = folder / "orphan.jsonl"
+    path.touch()
+    monkeypatch.setattr(cli_history, "discover", lambda *_: [(session, path)])
+    url = "/admin/api/code/sessions"
+    await client.get(url + "?include_cli=true")
+    await code.get_detail(sid)
+    original = await code.send(sid, str(uuid.uuid4()), session.revision, "initial", expected_epoch=code.epoch)
+    await asyncio.wait_for(harness.started.wait(), 3)
+    conn = harness.connections[0]
+    await conn.finish("turn-1", status)
+    await code.wait_idle(sid)
+    detail = await code.get_detail(sid)
+    body = dict(operation_id=str(uuid.uuid4()), expected_revision=detail.session.revision,
+                expected_epoch=code.epoch, continue_of=original.id)
+    def event(turn):
+        return json.dumps(dict(type="event_msg", timestamp="2026-01-01T00:00:00Z",
+                               payload=dict(type="task_started", turn_id=turn))) + "\n"
+
+    path.write_text(event("turn-1"))
+    harness.started.clear()
+    assert (await client.post(f"{url}/{sid}/turns", json=body)).status_code == 202
+    await asyncio.wait_for(harness.started.wait(), 3)
+    assert conn.inputs[-1][1] == ""
+    assert [i.text for i in (await code.get_detail(sid)).items if i.kind == "user"] == ["initial"]
+
+
+@pytest.mark.asyncio
+async def test_optimized_prompt_original_is_saved_separately(code_api):
+    client, code, harness, _, _ = code_api
+    session = await create_session(code_api)
+    sid = session["id"]
+    operation_id = str(uuid.uuid4())
+    result = await client.post(f"/admin/api/code/sessions/{sid}/turns", json={
+        "operation_id": operation_id,
+        "expected_revision": session["revision"],
+        "expected_epoch": code.epoch,
+        "text": "Generated prompt for the agent",
+        "prompt_original": "/Prompt original request",
+    })
+    assert result.status_code == 202, result.text
+    assert result.json()["text"] == "Generated prompt for the agent"
+    await asyncio.wait_for(harness.started.wait(), 2)
+    detail = await client.get(f"/admin/api/code/sessions/{sid}")
+    user = next(i for i in detail.json()["items"] if i["kind"] == "user")
+    assert user["text"] == "Generated prompt for the agent"
+    assert user["prompt_original"] == "/Prompt original request"
+    await harness.connections[0].finish("turn-1")
+    detail = await client.get(f"/admin/api/code/sessions/{sid}")
+    assert next(i for i in detail.json()["items"] if i["kind"] == "user")["prompt_original"] == "/Prompt original request"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("harness_name", ["claude", "codex"])
+@pytest.mark.parametrize("command", ["/prompt", "/optimize"])
+async def test_prompt_message_is_forwarded_during_active_run(code_api, harness_name, command):
+    client, code, harness, folder, _ = code_api
+    code._harnesses[harness_name] = harness
+    session_id, run_id, operation_id = (str(uuid.uuid4()) for _ in range(3))
+    session = await code.create_session(session_id, str(folder), harness_name)
+    await code.send(session_id, run_id, session.revision, "initial", expected_epoch=code.epoch)
+    await asyncio.wait_for(harness.started.wait(), 2)
+    connection = harness.connections[0]
+    sent = []
+    async def deliver(message_id, text):
+        sent.append((message_id, text))
+    async def steer(native_turn_id, message_id, text):
+        assert native_turn_id == "turn-1"
+        sent.append((message_id, text))
+    connection.send_message = deliver
+    connection.steer_turn = steer
+    original = command + " corrija o botão"
+    generated = "Fix the button and verify the expected interaction."
+    path = f"/admin/api/code/sessions/{session_id}/runs/{run_id}/messages"
+    payload = {"operation_id": operation_id, "text": generated, "expected_epoch": code.epoch,
+               "prompt_original": original}
+    response = await client.post(path, json=payload)
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "forwarded"
+    assert sent == [(operation_id, generated)]
+    detail = (await client.get(f"/admin/api/code/sessions/{session_id}")).json()
+    assert detail["run"]["status"] == "running"
+    item = next(i for i in detail["items"] if i["id"] == operation_id)
+    assert item["prompt_original"] == original
+    assert item["text"] == generated
+    assert (await client.post(path, json=payload)).json() == response.json()
+    assert (await client.post(path, json={**payload, "prompt_original": "different"})).status_code == 409
+    assert sent == [(operation_id, generated)]
+    await connection.finish("turn-1")
+    await code.wait_idle(session_id)
+    detail = (await client.get(f"/admin/api/code/sessions/{session_id}")).json()
+    assert next(i for i in detail["items"] if i["id"] == operation_id)["prompt_original"] == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("minutes", [0, -1, 1441, True, 1.5, "60"])
+async def test_turn_rejects_invalid_persistent_minutes(code_api, minutes):
+    client, code, _, _, _ = code_api
+    session = await create_session(code_api)
+    result = await client.post(
+        f"/admin/api/code/sessions/{session['id']}/turns",
+        json={
+            "operation_id": str(uuid.uuid4()),
+            "expected_revision": session["revision"],
+            "expected_epoch": code.epoch,
+            "text": "test",
+            "persistent_minutes": minutes,
+        },
+    )
+    assert result.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_persistent_turn_passes_custom_duration_to_codex(code_api, monkeypatch):
+    client, code, harness, _, _ = code_api
+    harness.efforts += ("persistent",)
+    session = await create_session(code_api)
+    configured = await code.update_settings(
+        session["id"], session["revision"], {"reasoning_effort": "persistent"}
+    )
+    prepare = harness.prepare
+    durations = []
+
+    async def capture(*args, persistent_minutes=None):
+        durations.append(persistent_minutes)
+        return await prepare(*args)
+
+    monkeypatch.setattr(harness, "prepare", capture)
+    result = await client.post(
+        f"/admin/api/code/sessions/{session['id']}/turns",
+        json={
+            "operation_id": str(uuid.uuid4()),
+            "expected_revision": configured.revision,
+            "expected_epoch": code.epoch,
+            "text": "test",
+            "persistent_minutes": 90,
+        },
+    )
+    assert result.status_code == 202
+    assert durations == [90]
+    await asyncio.wait_for(harness.started.wait(), 5)
+    await harness.connections[0].finish("turn-1")
+
+
+@pytest.mark.asyncio
+async def test_video_attachment_keeps_original_bytes_and_reaches_the_turn_as_video(code_api):
+    client,code,harness,folder,_=code_api
+    session=await create_session(code_api)
+    # The upload endpoint is a transport, not a decoder; the media tool
+    # probes the file only if called during the turn.
+    original=b"\x00\x00\x00\x18ftypmp42original-video"
+    upload=await client.post(
+        f"/admin/api/code/sessions/{session['id']}/attachments?media=video",
+        files={"file":("clip.mp4",original,"video/mp4")})
+    assert upload.status_code==201
+    aid=upload.json()["attachment_id"]
+    stored=folder/"attachments"/session["id"]/f"{aid}.mp4"
+    assert stored.read_bytes()==original
+    assert list(stored.parent.iterdir())==[stored]
+    sent=await client.post(
+        f"/admin/api/code/sessions/{session['id']}/turns",
+        json={"operation_id":str(uuid.uuid4()),"expected_revision":session["revision"],
+            "expected_epoch":code.epoch,"text":"O que acontece no vídeo?","attachment_ids":[aid]})
+    assert sent.status_code==202
+    await harness.started.wait()
+    assert str(stored) in harness.connections[0].inputs[0][1]
+
+
+@pytest.mark.asyncio
+async def test_video_request_keeps_distinct_file_and_multipart_bounds(code_api,monkeypatch):
+    from free_claude_code.application.code_sessions import attachments
+    from free_claude_code.api import code_sessions_routes
+    client,_,_,_,_=code_api
+    session=await create_session(code_api)
+    monkeypatch.setattr(attachments,"MAX_FILE_SIZE",16)
+    monkeypatch.setattr(attachments,"MAX_VIDEO_FILE_SIZE",64)
+    monkeypatch.setattr(code_sessions_routes,"MAX_VIDEO_FILE_SIZE",64)
+    url=f"/admin/api/code/sessions/{session['id']}/attachments?media=video"
+    good=await client.post(url,files={"file":("clip.mov",b"x"*40,"video/quicktime")})
+    assert good.status_code==201
+    too_big=await client.post(url,files={"file":("clip.mov",b"x"*65,"video/quicktime")})
+    assert too_big.status_code==413
+    not_video=await client.post(url,files={"file":("clip.txt",b"x"*40,"text/plain")})
+    assert not_video.status_code==413
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native_kind", ["imageView", "viewImage"])
+async def test_image_view_activity_projects_from_native_packets_without_raw(code_api, native_kind):
+    from free_claude_code.api.code_sessions_routes import _event_payload
+
+    client, code, harness, _, _ = code_api
+    session = await create_session(code_api)
+    await code.send(session["id"], str(uuid.uuid4()), session["revision"], "test", expected_epoch=code.epoch)
+    await asyncio.wait_for(harness.started.wait(), 3)
+    connection = harness.connections[0]
+    packets = CodexPackets(connection)
+    params = {"threadId": connection.thread_id, "turnId": "turn-1",
+              "item": {"id": "image-one", "type": native_kind, "path": "/tmp/033.png"}}
+    for phase in ("started", "completed"):
+        await packets.send("item/" + phase, params)
+        detail = (await client.get(f"/admin/api/code/sessions/{session['id']}")).json()
+        call = next(row for row in detail["items"] if row.get("tool_ref") == "image-one")
+        assert call["title"] == "Read" and call["tool_image_view"] is True
+        assert call["complete"] is (phase == "completed")
+        assert "raw" not in call and "tool_error" not in call
+        stored = next(i for i in (await code.get_detail(session["id"])).items if i.id == call["id"])
+        assert _event_payload({"item": stored.model_dump(mode="json")})["item"] == call
+    await connection.finish("turn-1")
+
+
+@pytest.mark.parametrize(("kind", "raw", "flags"), [
+    ("tool_call", {"item": {"type": "imageView", "status": "failed"}}, {"tool_error", "tool_image_view"}),
+    ("tool_call", {"item": {"type": "viewImage", "error": {"message": "unavailable"}}}, {"tool_error", "tool_image_view"}),
+    ("tool_call", {"item": {"type": "commandExecution", "command": "cat 033.png"}}, set()),
+    ("tool_call", {"input": {"file_path": "033.png"}}, set()),
+    ("tool_result", {"has_image": True, "is_error": False}, {"tool_result_image"}),
+    ("tool_result", {"has_image": True, "is_error": True}, {"tool_error"}),
+    ("tool_result", {"is_error": False}, set()),
+])
+def test_image_activity_only_from_typed_evidence(kind, raw, flags):
+    from free_claude_code.api.code_sessions_routes import _item_payload
+    from free_claude_code.application.code_sessions import CodeItem
+    item = CodeItem(id="a", session_id="s", run_id="r", sequence=1, kind=kind, raw=raw,
+                    title="Read", text='{"file_path":"033.png"}', complete=True)
+    result = _item_payload(item)
+    assert {key for key in ("tool_image_view", "tool_result_image", "tool_error") if result.get(key)} == flags
+    assert "raw" not in result

@@ -19,6 +19,8 @@ from free_claude_code.core.stream_delivery import (
 
 from .classifier_projection import ClassifierProjection
 from .stream_frames import frame_data, replace_frame_data
+from free_claude_code.core.visual_preview_delivery import visual_preview_enabled
+
 from .tool_call_buffer import ToolCallBuffer
 
 
@@ -64,7 +66,8 @@ class PublicResponseStream(AsyncIterator[str]):
         self._hide_reasoning = hide_reasoning
         self._decoder = AnthropicSSEDecoder()
         self._projection = ClassifierProjection() if hide_reasoning else None
-        self._tools = ToolCallBuffer(wire_api)
+        self._visual_preview = visual_preview_enabled.get() and wire_api == "messages"
+        self._tools = ToolCallBuffer(wire_api, visual_preview=self._visual_preview)
         self._delivered = DeliveredResponse(wire_api)
         self._continuation = ContinuationStream(self._delivered)
         state.bind_prefix(self._delivered.snapshot)
@@ -115,7 +118,7 @@ class PublicResponseStream(AsyncIterator[str]):
             )
             # Filter with the failing attempt's call identities before discarding it.
             (frame,) = self._tools.feed(frame)
-            self._tools = ToolCallBuffer(self._wire_api)
+            self._tools = ToolCallBuffer(self._wire_api, visual_preview=self._visual_preview)
             frame = self._finalize_frame(frame)
             return self._publish(frame, synthetic=True) or frame
 
@@ -184,7 +187,7 @@ class PublicResponseStream(AsyncIterator[str]):
         self._revision = self.state.attempt_revision
         self.state.transition = None
         self._decoder = AnthropicSSEDecoder()
-        self._tools = ToolCallBuffer(self._wire_api)
+        self._tools = ToolCallBuffer(self._wire_api, visual_preview=self._visual_preview)
         self._projection = ClassifierProjection() if self._hide_reasoning else None
         self._seen_starts.clear()
         self._pending_starts.clear()
@@ -234,7 +237,7 @@ class PublicResponseStream(AsyncIterator[str]):
         await self._events.aclose()
         self._pending_starts.clear()
         self._decoder = AnthropicSSEDecoder()
-        self._tools = ToolCallBuffer(self._wire_api)
+        self._tools = ToolCallBuffer(self._wire_api, visual_preview=self._visual_preview)
         self.state.bind_prefix(None)
         self._delivered = DeliveredResponse(self._wire_api)
         self._continuation = ContinuationStream(self._delivered)

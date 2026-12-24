@@ -45,6 +45,9 @@ class ClaudeTextStream {
         }
       }
     } else if (message.type === 'assistant') {
+      if (message.error || message.isApiErrorMessage || message.message?.model === '<synthetic>') {
+        return output;
+      }
       const topLevel = !message.parent_tool_use_id && message.message.id === this.messageId;
       // SDK confirmations carry completed blocks, not the full message content.
       // Count thinking/tool blocks too so their original stream indexes survive.

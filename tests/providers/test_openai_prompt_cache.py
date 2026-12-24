@@ -1,5 +1,9 @@
 from free_claude_code.providers.openai_responses.prompt_cache import (
     add_explicit_prompt_cache_breakpoint,
+    clear_unsupported_prompt_cache_models,
+    is_prompt_cache_options_error,
+    mark_explicit_prompt_cache_unsupported,
+    strip_explicit_prompt_cache,
 )
 
 
@@ -70,3 +74,28 @@ def test_returns_unchanged_when_explicit_caching_is_already_selected():
     }
 
     assert add_explicit_prompt_cache_breakpoint(body) == body
+
+
+def test_marks_model_unsupported_after_prompt_cache_options_rejection():
+    model = "gpt-6.2-sol-test-cache-reject"
+    clear_unsupported_prompt_cache_models()
+    try:
+        body = {
+            "model": model,
+            "instructions": "reference " * 1800,
+            "input": [{"role": "user", "content": "question"}],
+        }
+        augmented = add_explicit_prompt_cache_breakpoint(body)
+        assert "prompt_cache_options" in augmented
+        stripped = strip_explicit_prompt_cache(augmented)
+        assert "prompt_cache_options" not in stripped
+        assert "prompt_cache_breakpoint" not in str(stripped)
+        assert is_prompt_cache_options_error(
+            RuntimeError(
+                '{"code":"invalid_parameter","message":"prompt_cache_options is not supported on this model","param":"prompt_cache_options"}'
+            )
+        )
+        mark_explicit_prompt_cache_unsupported(model)
+        assert add_explicit_prompt_cache_breakpoint(body) == body
+    finally:
+        clear_unsupported_prompt_cache_models()

@@ -1005,3 +1005,124 @@ button.startup-busy, .startup-spinner { display: inline-flex; align-items: cente
 .usage-cache-card strong { overflow-wrap: anywhere; }
 .usage-recent table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .usage-recent th, .usage-recent td { padding: 10px 8px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }
+
+.connected-accounts-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.connected-account-item {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line-strong);
+  background: rgba(255, 255, 255, 0.02);
+  font-size: 12px;
+}
+
+.connected-account-item.is-active {
+  border-color: var(--accent-border);
+  background: var(--accent-muted);
+}
+
+.connected-account-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.connected-account-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+
+.connected-account-controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.connected-account-btn {
+  min-height: 0;
+  padding: 4px 8px;
+  font-size: 11px;
+  line-height: 1;
+}
+
+.connected-account-remove {
+  padding: 4px 8px;
+}
+
+.account-quota {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.account-quota-window {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.account-quota-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 6px;
+  font-size: 11px;
+}
+
+.account-quota-label {
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.account-quota-value {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.account-quota-value.is-ok { color: var(--ok); }
+.account-quota-value.is-warn { color: var(--warn); }
+.account-quota-value.is-error { color: var(--error); }
+
+.account-quota-reset {
+  margin-left: auto;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.account-quota-track {
+  width: 100%;
+  height: 5px;
+  border-radius: var(--radius-full);
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.account-quota-fill {
+  height: 100%;
+  border-radius: var(--radius-full);
+  transition: width var(--transition-fast);
+}
+
+.account-quota-fill.is-ok { background: var(--ok); }
+.account-quota-fill.is-warn { background: var(--warn); }
+.account-quota-fill.is-error { background: var(--error); }
+
+.account-quota-note {
+  color: var(--muted);
+  font-size: 11px;
+}

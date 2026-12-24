@@ -5,6 +5,7 @@ from free_claude_code.application.code_sessions.models import (
     CodeItem,
     CodeRun,
     CodeSession,
+    CodeUnavailableError,
     HarnessEvent,
     ItemUpdate,
     NativeThread,
@@ -122,7 +123,7 @@ def test_recovery_updates_historical_run_without_replacing_current_run():
             ),
         ),
     )
-    ((turn, recovered),) = state.match_history(native, (old, current))
+    ((turn, recovered),) = state.match_history(native, (old, current), {})
     assert turn.id == recovered.native_turn_id == "old-turn"
     assert recovered.status == "failed" and recovered.finished_at == 100
     assert recovered.error == "Connection lost"
@@ -218,3 +219,31 @@ def test_only_new_turn_started_can_bind_an_unacknowledged_submission():
         known_turn=False,
     )
     assert not state.accepts_event(HarnessEvent("generation", "other-thread", "notice"))
+
+
+def test_match_history_skips_unowned_native_compaction_turns():
+    state = running_state()
+    run = state.run
+    native = NativeThread("native", (
+        NativeTurn("turn"),
+        NativeTurn("empty-interrupted", status="interrupted"),
+        NativeTurn("empty-failed", status="failed"),
+        NativeTurn("compact", (
+            ItemUpdate("compact", "checkpoint", "tool_call", title="contextCompaction"),
+        )),
+    ))
+
+    assert [turn.id for turn, _ in state.match_history(native, (run,), {})] == ["turn"]
+
+    unresolved = run.model_copy(update={"id": "pending", "native_turn_id": None})
+    with pytest.raises(CodeUnavailableError, match="No input was resent"):
+        state.match_history(native, (run, unresolved), {})
+
+
+def test_match_history_keeps_compaction_in_an_owned_turn():
+    state = running_state()
+    item = ItemUpdate("turn", "checkpoint", "tool_call", title="contextCompaction")
+    turn = NativeTurn("turn", (item,))
+    native = NativeThread("native", (turn,))
+
+    assert state.match_history(native, (state.run,), {}) == ((turn, state.run),)

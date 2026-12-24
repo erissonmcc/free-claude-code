@@ -91,3 +91,30 @@ def test_encoder_execution_errors_are_not_hidden() -> None:
         pytest.raises(RuntimeError, match="encode failed"),
     ):
         token_estimation.estimate_text_tokens("hello")
+
+
+def test_idle_encoder_expires_and_reloads_without_losing_exact_counts():
+    first = _RecordingEncoder([1, 2])
+    second = _RecordingEncoder([1, 2])
+    with (
+        patch.object(token_estimation, "_ENCODER", token_estimation._Uninitialized()),
+        patch.object(token_estimation, "_ENCODER_TIMER", None),
+        patch.object(token_estimation, "_ENCODER_LAST_USED", 0),
+        patch.object(token_estimation, "_load_encoder", side_effect=[first, second]) as load,
+        patch.object(token_estimation, "_schedule_encoder_expiry") as schedule,
+        patch.object(token_estimation, "monotonic", return_value=100) as clock,
+    ):
+        assert token_estimation.estimate_text_tokens("hello world") == 2
+        clock.return_value = 200
+        assert token_estimation.estimate_text_tokens("hello world") == 2
+        assert load.call_count == 1
+        clock.return_value = 400
+        token_estimation._expire_idle_encoder()
+        assert token_estimation._ENCODER is first
+        schedule.assert_called_with(100)
+        clock.return_value = 501
+        token_estimation._expire_idle_encoder()
+        assert isinstance(token_estimation._ENCODER, token_estimation._Uninitialized)
+        assert token_estimation.estimate_text_tokens("hello world") == 2
+        assert load.call_count == 2
+        assert token_estimation._ENCODER is second

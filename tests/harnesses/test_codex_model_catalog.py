@@ -188,7 +188,7 @@ def test_codex_catalog_projects_known_capabilities_and_preserves_unknown_default
     assert vision["default_reasoning_level"] == "medium"
     assert vision["supported_reasoning_levels"]
     assert vision["supports_reasoning_summaries"] is True
-    assert vision["default_reasoning_summary"] == "none"
+    assert vision["default_reasoning_summary"] == "auto"
     assert vision["context_window"] == 131072
     assert vision["max_context_window"] == 131072
 
@@ -204,6 +204,22 @@ def test_codex_catalog_projects_known_capabilities_and_preserves_unknown_default
     assert unknown["default_reasoning_level"] == "medium"
     assert unknown["supported_reasoning_levels"]
     assert unknown["supports_reasoning_summaries"] is True
-    assert unknown["default_reasoning_summary"] == "none"
+    assert unknown["default_reasoning_summary"] == "auto"
     assert unknown["context_window"] == 200000
     assert unknown["max_context_window"] == 200000
+
+
+
+
+
+def test_astra_63_codex_context_window() -> None:
+    payload = _models_payload("openai/gpt-6.3-astra", "openai/gpt-6.2-astra")
+    for model in payload["data"]:
+        model["contextWindow"] = 272000
+    candidates = catalog_models_from_response(payload)
+    entries = _catalog_models(build_codex_model_catalog(candidates))
+    models = {entry["slug"]: entry for entry in entries}
+    astra = models["openai/gpt-6.3-astra"]
+    assert astra["context_window"] == astra["max_context_window"] == 400000
+    assert astra["effective_context_window_percent"] == 95
+    assert models["openai/gpt-6.2-astra"]["context_window"] == 272000

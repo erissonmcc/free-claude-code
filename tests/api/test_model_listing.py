@@ -242,6 +242,14 @@ def test_models_list_works_with_empty_discovery_catalog():
     assert "claude-sonnet-4-20250514" in ids
 
 
+def test_responses_offers_persistent_only_for_astra_63():
+    app = create_test_app(_settings(model="openai/gpt-6.3-astra", model_opus=None))
+    rows = TestClient(app).get("/v1/models?view=responses").json()["data"]
+    efforts = {row["id"]: row["reasoningEfforts"] for row in rows}
+    assert "persistent" in efforts["openai/gpt-6.3-astra"]
+    assert "persistent" not in efforts["deepseek/deepseek-chat"]
+
+
 def test_direct_model_views_exclude_claude_aliases_and_duplicate_variants():
     app = create_test_app(_settings(model_opus=None, model_haiku=None))
     manager = provider_manager_for_app(app)
@@ -511,3 +519,6 @@ def test_real_json_catalog_agrees_with_application_identity_and_known_metadata(v
     expected = read_model_catalog(app.state.services.requests)
     payload = TestClient(app).get(f"/v1/models?view={view}").json()
     assert model_catalog_from_response(payload) == expected
+
+
+

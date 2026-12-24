@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from free_claude_code.application.code_sessions import CodeValidationError
@@ -335,7 +337,8 @@ def test_command_completion_keeps_output_and_exit_code():
     )
     assert "output" in event.item.detail
     assert "1" in event.item.detail
-    assert event.item.title == "pytest"
+    assert event.item.title == "Bash"
+    assert json.loads(event.item.text) == {"command": "pytest", "cwd": "/work"}
 
 
 def test_approval_can_only_select_exact_native_offered_decisions():
@@ -547,3 +550,57 @@ def test_history_preserves_native_turns_client_ids_and_failure_details():
         "message": "Rejected",
         "additionalDetails": "details",
     }
+
+
+def test_turn_plan_updated_projects_normalized_steps_item():
+    protocol = CodexProtocol("g")
+    event = protocol.notification(
+        "turn/plan/updated",
+        {
+            "threadId": "thread-1",
+            "turnId": "turn-1",
+            "explanation": "Avançando para os testes",
+            "plan": [
+                {"step": "Ler código", "status": "completed"},
+                {"step": "Implementar correção", "status": "inProgress"},
+                {"step": "Rodar testes", "status": "pending"},
+            ],
+        },
+    )
+    assert event is not None and event.kind == "item" and event.item is not None
+    assert event.item.item_id == "plan:turn-1"
+    assert event.item.kind == "tool_call"
+    assert event.item.title == "update_plan"
+    import json
+    payload = json.loads(event.item.text)
+    assert payload == {
+        "explanation": "Avançando para os testes",
+        "steps": [
+            {"title": "Ler código", "status": "completed"},
+            {"title": "Implementar correção", "status": "in_progress"},
+            {"title": "Rodar testes", "status": "pending"},
+        ],
+    }
+    assert protocol.notification(
+        "turn/plan/updated",
+        {"threadId": "thread-1", "turnId": "turn-1", "plan": []},
+    ) is None
+
+
+def test_native_compaction_item_is_projected_through_start_and_completion():
+    protocol = CodexProtocol("generation")
+    params = {
+        "threadId": "thread",
+        "turnId": "turn",
+        "item": {"type": "contextCompaction", "id": "compact"},
+    }
+    started = protocol.notification("item/started", params)
+    completed = protocol.notification("item/completed", params)
+
+    assert started is not None and started.item is not None
+    assert completed is not None and completed.item is not None
+    assert started.item.kind == "tool_call"
+    assert started.item.title == "contextCompaction"
+    assert started.item.item_id == completed.item.item_id == "compact"
+    assert not started.item.complete
+    assert completed.item.complete

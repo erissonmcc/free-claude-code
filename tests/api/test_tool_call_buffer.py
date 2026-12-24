@@ -615,3 +615,48 @@ async def test_incomplete_terminal_without_item_completion_discards_pending_call
     assert final.data["response"]["incomplete_details"] == {
         "reason": "max_output_tokens"
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name,authorize,live", [
+    ("compose_message",True,True), ("generate_ui",True,True),
+    ("run_command",True,False), ("compose_message",False,False),
+])
+async def test_only_approved_inert_visual_tool_deltas_bypass_buffer(name,authorize,live):
+    from free_claude_code.core.visual_preview_delivery import allow_visual_preview, issue_visual_preview
+
+    events=[
+        _start("messages"),
+        ("content_block_start",{"index":0,"content_block":{"type":"tool_use","id":"call_visual","name":name,"input":{}}}),
+        ("content_block_delta",{"index":0,"delta":{"type":"input_json_delta","partial_json":'{"parts":[{"text":"preview"}'}}),
+        ("content_block_stop",{"index":0}),
+        *_end("messages"),
+    ]
+    frames=_frames("messages",events)
+    held=asyncio.Event()
+    finish=asyncio.Event()
+    sent=[]
+
+    async def body():
+        for frame in frames[:3]:
+            yield frame
+        held.set()
+        await finish.wait()
+        for frame in frames[3:]:
+            yield frame
+
+    async def send(message: Message):
+        if message["type"]=="http.response.body":
+            sent.append(message.get("body",b"").decode())
+
+    with issue_visual_preview() as nonce:
+        with allow_visual_preview(nonce if authorize else "public-client-supplied"):
+            response=await _response("messages",body())
+    task=asyncio.create_task(_serve(response,send=send))
+    try:
+        await asyncio.wait_for(held.wait(),1)
+        assert ("preview" in "".join(sent)) is live
+    finally:
+        finish.set()
+        await asyncio.wait_for(task,1)
+    assert "".join(sent)=="".join(frames)

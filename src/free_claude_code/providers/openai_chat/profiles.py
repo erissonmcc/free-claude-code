@@ -44,6 +44,7 @@ _LOW_MEDIUM_HIGH = (
     (ReasoningEffort.HIGH, "high"),
     (ReasoningEffort.XHIGH, "high"),
     (ReasoningEffort.MAX, "high"),
+    (ReasoningEffort.ULTRA, "high"),
 )
 _MINIMAL_TO_XHIGH = (
     (ReasoningEffort.MINIMAL, "minimal"),
@@ -52,6 +53,7 @@ _MINIMAL_TO_XHIGH = (
     (ReasoningEffort.HIGH, "high"),
     (ReasoningEffort.XHIGH, "xhigh"),
     (ReasoningEffort.MAX, "xhigh"),
+    (ReasoningEffort.ULTRA, "xhigh"),
 )
 _LOW_TO_MAX = (
     (ReasoningEffort.MINIMAL, "low"),
@@ -60,6 +62,7 @@ _LOW_TO_MAX = (
     (ReasoningEffort.HIGH, "high"),
     (ReasoningEffort.XHIGH, "max"),
     (ReasoningEffort.MAX, "max"),
+    (ReasoningEffort.ULTRA, "max"),
 )
 _KIMI_CODE_EFFORTS = (
     (ReasoningEffort.MINIMAL, "low"),
@@ -68,6 +71,7 @@ _KIMI_CODE_EFFORTS = (
     (ReasoningEffort.HIGH, "high"),
     (ReasoningEffort.XHIGH, "max"),
     (ReasoningEffort.MAX, "max"),
+    (ReasoningEffort.ULTRA, "max"),
 )
 _TEXT_INPUT_MODALITIES = frozenset({ModelInputModality.TEXT})
 
@@ -627,6 +631,7 @@ OPENAI_CHAT_PROFILES: dict[str, OpenAIChatProfile] = {
                 (ReasoningEffort.HIGH, "high"),
                 (ReasoningEffort.XHIGH, "xhigh"),
                 (ReasoningEffort.MAX, "max"),
+                (ReasoningEffort.ULTRA, "max"),
             ),
             disabled_value="none",
             enabled_value="high",

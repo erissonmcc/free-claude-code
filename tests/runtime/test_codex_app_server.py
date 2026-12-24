@@ -86,8 +86,9 @@ def factory_runtime():
 
 @pytest.mark.asyncio
 async def test_factory_open_preserves_setup_and_catalog_until_process_exit(
-    tmp_path, factory_peer, factory_runtime
+    tmp_path, factory_peer, factory_runtime, monkeypatch
 ):
+    monkeypatch.setenv("HOME", str(tmp_path))
     env = dict(os.environ) | {
         "CODEX_HOME": str(tmp_path / "codex-home"),
         "CODEX_THREAD_ID": "parent-thread",
@@ -114,11 +115,13 @@ async def test_factory_open_preserves_setup_and_catalog_until_process_exit(
             "auth": {"command": "fcc-codex", "args": ["--print-proxy-auth-token"]},
             "wire_api": "responses",
         }
-        assert factory_peer.command[-5:] == (
+        assert factory_peer.command[-7:] == (
             "-c",
             "features.default_mode_request_user_input=true",
             "-c",
             "tools.experimental_request_user_input.enabled=true",
+            "-c",
+            "tools.update_plan.enabled=true",
             "app-server",
         )
         assert factory_peer.env["CODEX_HOME"] == env["CODEX_HOME"]
@@ -208,8 +211,8 @@ async def test_child_warning_during_shutdown_allows_connection_replacement(
     releases = []
     warning = asyncio.Event()
 
-    async def selection_for(model, effort, mode):
-        selection = await prepare(model, effort, mode)
+    async def selection_for(model, effort, mode, service_tier=None):
+        selection = await prepare(model, effort, mode, service_tier)
 
         async def open_native(cwd, sink):
             release = tmp_path / f"release-{len(connections)}"
@@ -318,7 +321,9 @@ async def test_complete_mode_overrides_restore_native_defaults(
     monkeypatch.setattr(native, "rpc", rpc)
     thread = await native.create_thread()
     assert thread.permission_defaults == defaults
-    assert rpc.call_args.args[1] == {"cwd": str(tmp_path), "modelProvider": "fcc"}
+    assert rpc.call_args.args[1]["cwd"] == str(tmp_path)
+    assert rpc.call_args.args[1]["modelProvider"] == "fcc"
+    assert "images-column" in rpc.call_args.args[1]["developerInstructions"]
     rpc.return_value = {"turn": {"id": "turn"}}
     harness = FakeHarness()
     expected = {
@@ -472,12 +477,13 @@ async def test_jsonl_large_unicode_events_can_precede_rpc_ack(tmp_path):
 async def test_terminal_storage_failure_drains_the_native_dispatcher(
     database_factory, tmp_path, monkeypatch
 ):
+    monkeypatch.setattr(CodeService, "_generate_ai_title", AsyncMock())
     harness = FakeHarness()
     prepare = harness.prepare
     connections = []
 
-    async def select(model, effort, mode):
-        selection = await prepare(model, effort, mode)
+    async def select(model, effort, mode, service_tier=None):
+        selection = await prepare(model, effort, mode, service_tier)
 
         async def open_native(cwd, sink):
             native = CodexAppServer(
@@ -690,3 +696,143 @@ async def test_turn_start_resets_sticky_effort_and_preserves_client_identity(
         and request["model"] == "native-slug"
         for request in requests
     )
+
+
+@pytest.mark.asyncio
+async def test_steer_targets_only_the_expected_native_turn():
+    connection = CodexAppServer([], {}, ".", AsyncMock())
+    connection.thread_id = "thread-1"
+    connection.rpc = AsyncMock(return_value={"turnId": "turn-1"})
+
+    await connection.steer_turn("turn-1", "message-1", "mude de direção")
+
+    connection.rpc.assert_awaited_once_with("turn/steer", {
+        "threadId": "thread-1",
+        "expectedTurnId": "turn-1",
+        "clientUserMessageId": "message-1",
+        "input": [{"type": "text", "text": "mude de direção"}],
+    })
+    connection.rpc.return_value = {"turnId": "different-turn"}
+    with pytest.raises(CodeUnavailableError):
+        await connection.steer_turn("turn-1", "message-2", "outro pedido")
+
+
+@pytest.mark.asyncio
+async def test_fast_prompt_preserves_model_and_uses_low_effort():
+    from types import SimpleNamespace
+
+    connection = CodexAppServer([], {}, ".", AsyncMock(), model_slugs={"provider/model": "native-model"})
+    connection.thread_id = "thread-1"
+    connection.rpc = AsyncMock(return_value={"turn": {"id": "turn-1"}})
+    selection = SimpleNamespace(model="provider/model", mode="full_access", reasoning_effort="high")
+    assert await connection.start_turn("/fast abra o editor", selection, "msg", {}) == "turn-1"
+    method, params = connection.rpc.call_args.args
+    assert method == "turn/start"
+    assert params["model"] == "native-model"
+    assert params["effort"] == "low"
+    assert params["input"] == [{"type": "text", "text": "abra o editor"}]
+
+
+@pytest.mark.asyncio
+async def test_codex_sends_image_paths_as_native_image_inputs(tmp_path):
+    from types import SimpleNamespace
+
+    connection = CodexAppServer([], {}, ".", AsyncMock(), model_slugs={"provider/model": "native-model"})
+    connection.thread_id = "thread-1"
+    connection.rpc = AsyncMock(return_value={"turn": {"id": "turn-1"}})
+    selection = SimpleNamespace(model="provider/model", mode="full_access", reasoning_effort="low")
+    images = (tmp_path / "sheet-1.jpg", tmp_path / "sheet-2.jpg")
+    expected = [
+        {"type": "text", "text": "Analyze the video"},
+        *({"type": "localImage", "path": str(path)} for path in images),
+    ]
+    await connection.start_turn("Analyze the video", selection, "msg", {}, image_paths=images)
+    assert connection.rpc.call_args.args[1]["input"] == expected
+    connection.rpc.return_value = {"turnId": "turn-1"}
+    await connection.steer_turn("turn-1", "next", "Analyze the video", image_paths=images)
+    assert connection.rpc.call_args.args[1]["input"] == expected
+
+
+@pytest.mark.asyncio
+async def test_continuation_has_no_user_input():
+    from types import SimpleNamespace
+
+    connection = CodexAppServer([], {}, ".", AsyncMock(), model_slugs={"provider/model": "native-model"})
+    connection.thread_id = "thread-1"
+    connection.rpc = AsyncMock(return_value={"turn": {"id": "turn-2"}})
+    selection = SimpleNamespace(model="provider/model", mode="full_access", reasoning_effort="high")
+    await connection.start_turn("", selection, "operation", {})
+    method, params = connection.rpc.call_args.args
+    assert method == "turn/start"
+    assert params["input"] == []
+    assert "clientUserMessageId" not in params
+
+
+@pytest.mark.asyncio
+async def test_subagent_failed_turn_marked_and_continued_without_hijacking_main_thread():
+    from types import SimpleNamespace
+    from free_claude_code.application.code_sessions.models import HarnessEvent
+
+    events = []
+
+    async def sink(event):
+        events.append(event)
+
+    connection = CodexAppServer([], {}, ".", sink, model_slugs={"provider/model": "native-model"})
+    connection.thread_id = "main-thread"
+    connection._owned_threads.update({"main-thread", "child-thread"})
+    connection._alive = True
+
+    connection._queue.put_nowait(
+        HarnessEvent(connection.generation, "child-thread", "turn_completed", turn_id="ct-1",
+                     status="failed", message="429 Too Many Requests")
+    )
+    connection._queue.put_nowait(None)
+    await connection._dispatch()
+    assert len(events) == 1
+    assert events[0].thread_id == "child-thread"
+    assert events[0].raw["fcc_owned_subagent"] is True
+
+    calls = []
+
+    async def fake_rpc(method, params, *, pending_operation=None):
+        calls.append((method, params, pending_operation))
+        if len(calls) == 1:
+            raise CodeConflictError("thread not loaded")
+        if method == "thread/resume":
+            return {"thread": {"id": "child-thread"}}
+        return {"turn": {"id": "ct-2"}}
+
+    connection.rpc = fake_rpc
+    selection = SimpleNamespace(model="provider/model", mode="full_access", reasoning_effort="high")
+    turn_id = await connection.continue_subagent_turn("child-thread", selection, {})
+    assert turn_id == "ct-2"
+    assert connection.thread_id == "main-thread"
+    assert calls[0][0] == "turn/start" and calls[0][1]["threadId"] == "child-thread"
+    assert calls[1][0] == "thread/resume" and calls[1][2] == "subagent/resume"
+    assert calls[2][0] == "turn/start" and calls[2][1]["input"] == []
+
+
+@pytest.mark.asyncio
+async def test_custom_deadline_isolated_in_codex_launch(tmp_path, factory_peer, factory_runtime):
+    model = "openai/gpt-6.3-astra"
+    factory_runtime.wait_for_catalog.return_value = ModelCatalogSnapshot(
+        factory_runtime.current_settings(), (ProviderModelInfo(model, supports_thinking=True),)
+    )
+    factory = CodexHarnessFactory(factory_runtime, binary="test-codex")
+    custom = await factory.prepare(model, "persistent", "config", persistent_minutes=90)
+    native = await custom.open(str(tmp_path), AsyncMock())
+    try:
+        data = json.loads(factory_peer.catalog.read_text())
+        entry = next(row for row in data["models"] if row["slug"] == model)
+        budget = entry["model_messages"]["persistent_turn_budget"]
+        assert budget["budget_seconds"] == 5400
+        assert budget["refresh_interval_seconds"] == 2700
+        assert native.supports(custom)
+        default = await factory.prepare(model, "persistent", "config")
+        assert not native.supports(default)
+        assert default.configuration_key == (
+            await factory.prepare(model, "persistent", "config", persistent_minutes=1440)
+        ).configuration_key
+    finally:
+        await native.close()

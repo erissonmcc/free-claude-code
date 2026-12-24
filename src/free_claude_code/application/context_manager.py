@@ -4,12 +4,15 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import inspect
 import json
+from functools import partial
 from typing import Protocol
 
+from free_claude_code.core.async_tasks import run_sync_owned
+from free_claude_code.core.image_payloads import redact_inline_images
 from free_claude_code.core.token_estimation import estimate_text_tokens
 
 
@@ -20,9 +23,9 @@ class ContextPolicy:
     enabled: bool = True
     max_input_tokens: int | None = None
     response_reserve_tokens: int = 8192
-    minimum_recent_messages: int = 6
-    max_tool_result_tokens: int = 20000
-    summary_target_tokens: int = 2048
+    minimum_recent_messages: int = 12
+    max_tool_result_tokens: int = 16000
+    summary_target_tokens: int = 4096
     max_compaction_passes: int = 3
     growth_limit_percent: int = 25
 
@@ -123,7 +126,16 @@ class StructuredSummary:
             raise ValueError("summary must be a structured mapping")
         current_task = value.get("current_task", "")
         if not isinstance(current_task, str):
-            raise ValueError("summary current_task must be text")
+            if current_task is None:
+                current_task = ""
+            elif isinstance(current_task, (Mapping, list, tuple, int, float, bool)):
+                current_task = json.dumps(
+                    current_task, ensure_ascii=False, sort_keys=True
+                )
+            else:
+                raise ValueError(
+                    f"summary current_task must be text, got {type(current_task).__name__}"
+                )
         fields = (
             "requirements",
             "preferences",
@@ -138,11 +150,32 @@ class StructuredSummary:
         normalized: dict[str, tuple[str, ...]] = {}
         for name in fields:
             entries = value.get(name, ())
-            if not isinstance(entries, (list, tuple)) or any(
-                not isinstance(entry, str) for entry in entries
-            ):
-                raise ValueError(f"summary {name} must be a list of text")
-            normalized[name] = tuple(entries)
+            if entries is None:
+                normalized[name] = ()
+            elif isinstance(entries, str):
+                stripped = entries.strip()
+                normalized[name] = (stripped,) if stripped else ()
+            elif isinstance(entries, (list, tuple)):
+                coerced: list[str] = []
+                for entry in entries:
+                    if entry is None:
+                        continue
+                    if isinstance(entry, str):
+                        if entry.strip():
+                            coerced.append(entry)
+                    elif isinstance(entry, (Mapping, list, tuple, int, float, bool)):
+                        coerced.append(
+                            json.dumps(entry, ensure_ascii=False, sort_keys=True)
+                        )
+                    else:
+                        coerced.append(str(entry))
+                normalized[name] = tuple(coerced)
+            elif isinstance(entries, Mapping):
+                normalized[name] = (
+                    json.dumps(entries, ensure_ascii=False, sort_keys=True),
+                )
+            else:
+                normalized[name] = (str(entries),)
         return cls(current_task=current_task, **normalized)
 
 
@@ -613,9 +646,13 @@ async def _summarize_in_bounded_batches(
 
 def _summary_fragments(group: MessageGroup, max_source_chars: int) -> tuple[MessageGroup, ...]:
     """Bound the summary representation without splitting retained history."""
-    serialized = json.dumps(group.messages, ensure_ascii=False, default=str)
+    summary_view = replace(
+        group,
+        messages=tuple(redact_inline_images(message)[0] for message in group.messages),
+    )
+    serialized = json.dumps(summary_view.messages, ensure_ascii=False, default=str)
     if len(serialized) <= max_source_chars:
-        return (group,)
+        return (summary_view,)
     # Reserve room for JSON framing and the synthetic fragment label.
     chunk_size = max(256, max_source_chars - 1024)
     overlap = min(256, chunk_size // 8)
@@ -676,6 +713,81 @@ async def _consolidate_summary(
     return combined, calls
 
 
+def _extractive_fallback_summary(
+    groups: Sequence[MessageGroup], *, target_tokens: int
+) -> StructuredSummary:
+    """Build a bounded, lossless-intent extractive summary when LLM summarization fails."""
+    import re as _re
+
+    max_chars = max(1200, target_tokens * 3)
+    user_goals: list[str] = []
+    decisions: list[str] = []
+    tool_refs: list[str] = []
+    errors: list[str] = []
+    files_seen: list[str] = []
+    file_re = _re.compile(r"(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8}")
+
+    def _extract_text(obj: object) -> str:
+        if isinstance(obj, str):
+            return obj
+        if isinstance(obj, Mapping):
+            parts = []
+            for key in ("text", "content", "output", "input", "arguments", "name"):
+                val = obj.get(key)
+                if val is not None:
+                    piece = _extract_text(val)
+                    if piece:
+                        parts.append(piece)
+            return " ".join(parts)
+        if isinstance(obj, (list, tuple)):
+            return " ".join(_extract_text(item) for item in obj if item is not None)
+        return ""
+
+    for group in groups:
+        for msg in group.messages:
+            if not isinstance(msg, Mapping):
+                continue
+            role = str(msg.get("role") or msg.get("type") or "").lower()
+            raw_text = _re.sub(r"\s+", " ", _extract_text(msg)).strip()
+            if not raw_text:
+                continue
+            for match in file_re.findall(raw_text):
+                if match not in files_seen and len(files_seen) < 24:
+                    files_seen.append(match)
+            snippet = raw_text[:220] + ("…" if len(raw_text) > 220 else "")
+            if role == "user":
+                if len(user_goals) < 8:
+                    user_goals.append(snippet)
+            elif "tool" in role or "function" in role or group.kind == "tool":
+                if len(tool_refs) < 12:
+                    tool_refs.append(snippet)
+            else:
+                if len(decisions) < 8:
+                    decisions.append(snippet)
+            lower = raw_text.lower()
+            if ("error" in lower or "erro" in lower or "failed" in lower or "exception" in lower) and len(errors) < 8:
+                errors.append(snippet)
+
+    current_task = user_goals[-1] if user_goals else (decisions[-1] if decisions else "Continue ongoing conversation.")
+    summary = StructuredSummary(
+        current_task=current_task[:300],
+        requirements=tuple(user_goals[:-1][:6]),
+        decisions=tuple(decisions[-6:]),
+        files=tuple(files_seen[:20]),
+        errors_and_fixes=tuple(errors[-6:]),
+        tool_result_references=tuple(tool_refs[-8:]),
+    )
+    serialized = json.dumps(asdict(summary), ensure_ascii=False, separators=(",", ":"))
+    if len(serialized) <= max_chars:
+        return summary
+    return StructuredSummary(
+        current_task=current_task[:260],
+        files=tuple(files_seen[:12]),
+        decisions=tuple(d[:140] for d in decisions[-3:]),
+        errors_and_fixes=tuple(e[:140] for e in errors[-3:]),
+    )
+
+
 def _summary_groups(summary: StructuredSummary) -> tuple[MessageGroup, ...]:
     values: list[object] = []
     if summary.current_task:
@@ -705,6 +817,50 @@ class ContextCompactor:
         self._policy = policy
 
     async def compact(
+        self,
+        request: ContextRequest,
+        groups: tuple[MessageGroup, ...],
+        *,
+        estimate_context: ContextEstimate,
+        summary_generator: SummaryGenerator,
+        checkpoint_store: CheckpointStore,
+        stable_prefix_digest: str,
+        scope_key: str,
+        policy_version: str,
+    ) -> ContextCompactionResult:
+        options = dict(
+            estimate_context=estimate_context,
+            summary_generator=summary_generator,
+            checkpoint_store=checkpoint_store,
+            stable_prefix_digest=stable_prefix_digest,
+            scope_key=scope_key,
+            policy_version=policy_version,
+        )
+        result = await self._compact_once(request, groups, **options)
+        if (
+            result.stop_reason not in {"no_progress", "over_budget", "pinned_context"}
+            or self._policy.minimum_recent_messages <= 1
+        ):
+            return result
+        recent_start = _recent_group_start(groups, self._policy.minimum_recent_messages)
+        retry_start = _recent_group_start(groups, 1)
+        if not any(
+            group.complete and not group.pinned
+            and group.kind in {"ordinary", "tool", "reasoning_metadata"}
+            for group in groups[recent_start:retry_start]
+        ):
+            return result
+
+        retry = await ContextCompactor(
+            replace(self._policy, minimum_recent_messages=1)
+        )._compact_once(request, groups, **options)
+        best = retry if retry.estimated_after_tokens < result.estimated_after_tokens else result
+        return replace(
+            best,
+            internal_summary_calls=result.internal_summary_calls + retry.internal_summary_calls,
+        )
+
+    async def _compact_once(
         self,
         request: ContextRequest,
         groups: tuple[MessageGroup, ...],
@@ -795,22 +951,16 @@ class ContextCompactor:
             request.protocol, candidate_messages
         )
         if deduplicated_count:
-            current_groups = _replace_group_messages(
+            deduplicated_groups = _replace_group_messages(
                 current_groups, summary_candidate_indices, deduplicated_messages
             )
-            current_estimate = await _resolve(estimate_context(current_groups, None))
-            passes += 1
-            if current_estimate >= before:
-                return ContextCompactionResult(
-                    current_groups,
-                    None,
-                    before,
-                    before,
-                    True,
-                    stop_reason="no_progress",
-                    duplicate_tool_outputs_removed=deduplicated_count,
-                    tool_results_limited=limited_count,
-                )
+            deduplicated_estimate = await _resolve(estimate_context(deduplicated_groups, None))
+            if deduplicated_estimate < before:
+                current_groups = deduplicated_groups
+                current_estimate = deduplicated_estimate
+                passes += 1
+            else:
+                deduplicated_count = 0
             if current_estimate <= budget_decision.input_budget_tokens:
                 return ContextCompactionResult(
                     current_groups,
@@ -845,7 +995,7 @@ class ContextCompactor:
             policy_version,
             scope_key,
         )
-        checkpoint = checkpoint_store.get(full_key)
+        checkpoint = await run_sync_owned(partial(checkpoint_store.get, full_key))
         if checkpoint is not None:
             summary = checkpoint.summary
         else:
@@ -860,12 +1010,13 @@ class ContextCompactor:
                     policy_version,
                     scope_key,
                 )
-                cached_prefix = checkpoint_store.get(prefix_key)
+                cached_prefix = await run_sync_owned(partial(checkpoint_store.get, prefix_key))
                 if cached_prefix is not None:
                     prior_summary = cached_prefix.summary
                     prior_count = count
                     break
             unseen = candidates[prior_count:]
+            used_extractive_fallback = False
             try:
                 generated_summary, internal_calls = await _summarize_in_bounded_batches(
                     unseen,
@@ -895,28 +1046,29 @@ class ContextCompactor:
                 from loguru import logger
 
                 logger.opt(exception=error).warning(
-                    "FCC context summary failed; refusing unsafe compaction"
+                    "FCC context LLM summary failed; falling back to deterministic extractive summary"
                 )
-                return ContextCompactionResult(
-                    current_groups,
-                    None,
-                    before,
-                    before,
-                    True,
-                    stop_reason="summary_failed",
-                    tool_results_limited=limited_count,
+                fallback_summary = _extractive_fallback_summary(
+                    unseen, target_tokens=self._policy.summary_target_tokens
                 )
-            checkpoint = SummaryCheckpoint(
-                source_span_digest=source_digest,
-                stable_prefix_digest=stable_prefix_digest,
-                provider=request.provider,
-                model=request.model,
-                protocol=request.protocol,
-                policy_version=policy_version,
-                scope_key=scope_key,
-                summary=summary,
-            )
-            checkpoint_store.put(checkpoint)
+                summary = (
+                    _merge_summaries(prior_summary, fallback_summary)
+                    if prior_summary is not None
+                    else fallback_summary
+                )
+                used_extractive_fallback = True
+            if not used_extractive_fallback:
+                checkpoint = SummaryCheckpoint(
+                    source_span_digest=source_digest,
+                    stable_prefix_digest=stable_prefix_digest,
+                    provider=request.provider,
+                    model=request.model,
+                    protocol=request.protocol,
+                    policy_version=policy_version,
+                    scope_key=scope_key,
+                    summary=summary,
+                )
+                await run_sync_owned(partial(checkpoint_store.put, checkpoint))
 
         retained = tuple(
             group

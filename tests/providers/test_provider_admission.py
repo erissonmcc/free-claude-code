@@ -450,6 +450,41 @@ async def test_direct_exhaustion_trace_keeps_the_logical_request_id() -> None:
 
 
 @pytest.mark.asyncio
+async def test_single_attempt_without_shared_recovery_does_not_poison_next_request() -> None:
+    controller = ProviderAdmissionController(
+        provider_name="single_attempt",
+        max_attempts=1,
+        coordinate_recovery=False,
+        rate_limit=100,
+    )
+    calls = 0
+
+    async def transient_failure() -> str:
+        nonlocal calls
+        calls += 1
+        raise _status_error(429)
+
+    async def succeeds() -> str:
+        nonlocal calls
+        calls += 1
+        return "OK"
+
+    with pytest.raises(httpx.HTTPStatusError):
+        await controller.start_execution().run_call(
+            transient_failure,
+            operation_kind=ProviderOperationKind.GENERATION,
+        )
+
+    assert controller._episode is None
+    result = await controller.start_execution().run_call(
+        succeeds, operation_kind=ProviderOperationKind.GENERATION,
+    )
+    assert result == "OK"
+    assert calls == 2
+    assert controller._episode is None
+
+
+@pytest.mark.asyncio
 async def test_non_retryable_error_is_attempted_once() -> None:
     controller = _controller()
     attempts = 0

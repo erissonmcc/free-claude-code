@@ -167,6 +167,77 @@ class HTTPWebToolsClient:
         parser.feed(text)
         return parser.results[:_MAX_SEARCH_RESULTS]
 
+    async def search_images(self, query: str, limit: int = 8) -> list[dict[str, str]]:
+        """Search public web images (Bing Images) and return verified HTTPS image URLs."""
+        import html as _html
+        import json as _json
+        import re as _re
+
+        clean_query = query.strip()
+        if not clean_query:
+            return []
+        capped_limit = max(1, min(int(limit), 12))
+        headers = {
+            **_WEB_TOOL_HTTP_HEADERS,
+            "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
+        }
+        async with (
+            httpx.AsyncClient(
+                timeout=_REQUEST_TIMEOUT_S,
+                follow_redirects=True,
+                headers=headers,
+            ) as client,
+            client.stream(
+                "GET",
+                "https://www.bing.com/images/search",
+                params={"q": clean_query, "form": "HDRSC2", "first": "1"},
+            ) as response,
+        ):
+            response.raise_for_status()
+            body_bytes = await _read_response_body_capped(
+                response, constants._MAX_WEB_FETCH_RESPONSE_BYTES
+            )
+        page = body_bytes.decode("utf-8", errors="replace")
+        results: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for raw_attr in _re.findall(r'class="iusc"[^>]*\bm="([^"]+)"', page):
+            try:
+                meta = _json.loads(_html.unescape(raw_attr))
+            except Exception:
+                continue
+            if not isinstance(meta, dict):
+                continue
+            murl = str(meta.get("murl") or "").strip()
+            turl = str(meta.get("turl") or "").strip()
+            title = str(meta.get("t") or "").strip()
+            candidate = murl if murl.startswith("https://") else turl
+            if not candidate.startswith("https://"):
+                continue
+            lower_url = candidate.lower().split("?", 1)[0]
+            if lower_url.endswith((".svg", ".ico")) or candidate in seen:
+                continue
+            seen.add(candidate)
+            results.append(
+                {
+                    "title": title or clean_query,
+                    "url": candidate,
+                    "thumbnail": turl if turl.startswith("https://") else candidate,
+                }
+            )
+            if len(results) >= capped_limit:
+                break
+        if not results:
+            for murl in _re.findall(r'murl&quot;:&quot;(https://[^&]+?)&quot;', page):
+                url = _html.unescape(murl).strip()
+                lower_url = url.lower().split("?", 1)[0]
+                if not url.startswith("https://") or lower_url.endswith((".svg", ".ico")) or url in seen:
+                    continue
+                seen.add(url)
+                results.append({"title": clean_query, "url": url, "thumbnail": url})
+                if len(results) >= capped_limit:
+                    break
+        return results
+
     async def fetch(self, url: str, *, egress: WebFetchEgressPolicy) -> WebFetchResult:
         """Fetch URL with manual redirects; each hop is DNS-pinned to validated addresses."""
         current_url = url

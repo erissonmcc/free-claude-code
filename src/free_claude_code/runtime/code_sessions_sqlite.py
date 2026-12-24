@@ -214,11 +214,13 @@ def _write_session(
         raise CodeConflictError("The original permission settings cannot be replaced.")
     fields = (
         {
+            "cwd",
             "title",
             "title_search",
             "auto_title",
             "model",
             "reasoning_effort",
+            "service_tier",
             "mode",
             "context_used_tokens",
             "revision",
@@ -420,9 +422,17 @@ class SQLiteCodeStore:
         return await self._execute(operation, write=write)
 
     def _recover(self, connection: sqlite3.Connection) -> None:
+        # The last banked checkpoint preceded the crash; boot time is not work.
+        connection.execute(
+            "UPDATE code_runs SET active_work_started_at = NULL "
+            "WHERE active_work_started_at IS NOT NULL"
+        )
         connection.execute(
             "UPDATE code_runs SET status = 'interrupted', finished_at = ?, error = ? "
-            "WHERE status IN ('preparing','running','stopping')",
+            "WHERE status IN ('preparing','running','stopping') "
+            "AND NOT (stop_requested = 0 AND coalesce(json_extract(error_details, '$.fcc_waiting_quota'), 0) = 1 "
+            "AND (status = 'running' OR (status = 'preparing' AND submission_started = 0 "
+            "AND coalesce(json_extract(error_details, '$.fcc_new_turn_quota'), '') IN ('offered','scheduled'))))",
             (
                 now_ms(),
                 "FCC restarted before this turn finished. Its input was not resent.",
@@ -455,23 +465,63 @@ class SQLiteCodeStore:
 
         return await self._run(operation, write=True)
 
-    async def regenerate(self, session: CodeSession, expected_revision: int, item_id: str, text: str) -> CodeRun:
+    async def regenerate(self, session: CodeSession, expected_revision: int, item_id: str, text: str, *, edited_message: str | None = None) -> CodeRun:
         def operation(connection: sqlite3.Connection) -> CodeRun:
             previous = _session(connection, session.id)
             if previous.revision != expected_revision:
                 raise CodeConflictError("A conversa mudou. Atualize antes de tentar novamente.")
             _idle(connection, session.id)
             row = connection.execute("SELECT * FROM code_items WHERE session_id=? AND id=?", (session.id, item_id)).fetchone()
-            if row is None or row["kind"] != "text" or not row["complete"]:
-                raise CodeConflictError("Selecione uma resposta concluída.")
+            if row is None or row["kind"] != ("user" if edited_message is not None else "text") or not row["complete"]:
+                raise CodeConflictError("A mensagem selecionada não pode ser alterada.")
+            if edited_message is not None:
+                sequence = connection.execute(
+                    "SELECT coalesce(max(sequence), 0) + 1 FROM code_items WHERE session_id=?", (session.id,)
+                ).fetchone()[0]
+                connection.execute("DELETE FROM code_items WHERE session_id=? AND sequence>=?", (session.id, row["sequence"]))
+                connection.execute(
+                    "DELETE FROM code_runs WHERE session_id=? AND id NOT IN (SELECT run_id FROM code_items WHERE session_id=?)",
+                    (session.id, session.id),
+                )
+                ordinal = connection.execute(
+                    "SELECT coalesce(max(ordinal), 0) + 1 FROM code_runs WHERE session_id=?", (session.id,)
+                ).fetchone()[0]
+                run = CodeRun(id=str(uuid.uuid4()), session_id=session.id, text=text, model=session.model,
+                    reasoning_effort=session.reasoning_effort, mode=session.mode, ordinal=ordinal,
+                    active_work_ms=0)
+                item = CodeItem(id=run.id, session_id=session.id, run_id=run.id, sequence=sequence,
+                    kind="user", text=edited_message, complete=True,
+                    raw={"sent_at": now_ms(), "edit_cutoff": row["sequence"]})
+                _write_session(connection, session, expected_revision, settings=False)
+                _insert(connection, "code_runs", run)
+                _insert(connection, "code_items", item)
+                return run
             run = _record(CodeRun, connection.execute("SELECT * FROM code_runs WHERE session_id=? AND id=?", (session.id, row["run_id"])).fetchone())
-            # Keep the original user row and everything preceding the selected answer.
-            connection.execute("DELETE FROM code_items WHERE session_id=? AND sequence>=?", (session.id, row["sequence"]))
+            # Keep only the original user row of this run (and everything before it),
+            # removing all previously generated tools/reasoning/answers of this run and any subsequent runs.
+            user_row = connection.execute(
+                "SELECT min(sequence) FROM code_items WHERE session_id=? AND run_id=? AND kind='user'",
+                (session.id, run.id),
+            ).fetchone()
+            user_seq = user_row[0] if user_row and user_row[0] is not None else None
+            if user_seq is not None:
+                connection.execute("DELETE FROM code_items WHERE session_id=? AND sequence>?", (session.id, user_seq))
+                # Regeneration retains the visible user message, but submits it to a
+                # new native turn. Its old native identity must not survive the rewind.
+                connection.execute(
+                    "UPDATE code_items SET native_turn_id=NULL, native_item_id=NULL "
+                    "WHERE session_id=? AND run_id=? AND sequence=? AND kind='user'",
+                    (session.id, run.id, user_seq),
+                )
+            else:
+                connection.execute("DELETE FROM code_items WHERE session_id=? AND sequence>=?", (session.id, row["sequence"]))
             connection.execute("DELETE FROM code_runs WHERE session_id=? AND ordinal>?", (session.id, run.ordinal))
             restarted = run.model_copy(update={"text": text, "status": "preparing", "model": session.model,
                 "reasoning_effort": session.reasoning_effort, "mode": session.mode, "native_turn_id": None,
-                "submission_started": False, "stop_requested": False, "error": None, "error_details": {},
-                "finished_at": None, "consumed_tokens": None, "created_at": now_ms()})
+                "previous_native_turn_id": None, "submission_started": False, "stop_requested": False,
+                "error": None, "error_details": {},
+                "finished_at": None, "consumed_tokens": None, "created_at": now_ms(),
+                "active_work_ms": 0, "active_work_started_at": None})
             values = _values(restarted)
             connection.execute("UPDATE code_runs SET " + ",".join(f"{key}=?" for key in values if key not in {"session_id", "id"}) + " WHERE session_id=? AND id=?",
                 tuple(value for key,value in values.items() if key not in {"session_id","id"}) + (session.id, run.id))
@@ -495,7 +545,7 @@ class SQLiteCodeStore:
             for run_id, new_id in remapped.items():
                 row = connection.execute("SELECT * FROM code_runs WHERE session_id=? AND id=?", (source_id, run_id)).fetchone()
                 run = _record(CodeRun, row)
-                _insert(connection, "code_runs", run.model_copy(update={"id": new_id, "session_id": session.id, "native_turn_id": None}))
+                _insert(connection, "code_runs", run.model_copy(update={"id": new_id, "session_id": session.id, "native_turn_id": None, "previous_native_turn_id": None}))
             for row in rows:
                 item = _record(CodeItem, row)
                 _insert(connection, "code_items", item.model_copy(update={"id": str(uuid.uuid4()), "session_id": session.id,
@@ -519,20 +569,81 @@ class SQLiteCodeStore:
                 )
                 parameters.extend([query.strip().casefold()] * 2)
             if cursor:
-                clauses.append("(updated_at, id) < (?, ?)")
+                clauses.append("(last_user_message_at, id) < (?, ?)")
                 parameters.extend(cursor)
             where = " WHERE " + " AND ".join(clauses) if clauses else ""
             rows = connection.execute(
-                "SELECT * FROM code_sessions"
+                "SELECT * FROM ("
+                "SELECT s.*, "
+                "COALESCE("
+                "(SELECT MAX(COALESCE(CAST(json_extract(i.raw, '$.sent_at') AS INTEGER), r.created_at)) "
+                "FROM code_items i JOIN code_runs r ON (r.session_id, r.id) = (i.session_id, i.run_id) "
+                "WHERE i.session_id = s.id AND i.kind = 'user'), "
+                "(SELECT MAX(r.created_at) FROM code_runs r WHERE r.session_id = s.id), "
+                "s.created_at"
+                ") AS last_user_message_at, "
+                "(SELECT r.status FROM code_runs r "
+                "WHERE r.session_id = s.id AND r.status IN ('preparing','running','stopping') "
+                "ORDER BY r.ordinal DESC LIMIT 1) AS active_run_status "
+                "FROM code_sessions s"
+                ") ranked"
                 + where
-                + " ORDER BY updated_at DESC, id DESC LIMIT ?",
+                + " ORDER BY last_user_message_at DESC, id DESC LIMIT ?",
                 (*parameters, limit + 1),
             ).fetchall()
-            sessions = tuple(_record(CodeSession, row) for row in rows[:limit])
+            selected = rows[:limit]
+            sessions = tuple(_record(CodeSession, row) for row in selected)
+            last_user_map = {
+                row["id"]: int(row["last_user_message_at"]) for row in selected
+            }
+            active_run_map = {
+                row["id"]: str(row["active_run_status"])
+                for row in selected
+                if row["active_run_status"]
+            }
             last = sessions[-1] if sessions and len(rows) > limit else None
-            return CodePage(sessions, (last.updated_at, last.id) if last else None)
+            return CodePage(
+                sessions,
+                (last_user_map[last.id], last.id) if last else None,
+                last_user_map,
+                active_run_map,
+            )
 
         return await self._run(operation, write=False)
+
+    async def claim_restart_continuations(self) -> tuple[tuple[str, str, int, int | None], ...]:
+        """Consume acknowledged shutdown tickets before any new external submission."""
+        def claim(connection: sqlite3.Connection):
+            tickets = tuple(tuple(row) for row in connection.execute(
+                """SELECT r.session_id, r.id, s.revision,
+                          json_extract(r.error_details, '$.fcc_restart_ticket.minutes')
+                     FROM code_runs r JOIN code_sessions s ON s.id = r.session_id
+                    WHERE s.status = 'ready' AND s.harness = 'codex' AND s.native_thread_id IS NOT NULL
+                      AND r.status = 'interrupted' AND r.stop_requested = 1
+                      AND r.submission_started = 1 AND r.native_turn_id IS NOT NULL
+                      AND s.revision = json_extract(r.error_details, '$.fcc_restart_ticket.revision')
+                      AND NOT EXISTS (SELECT 1 FROM code_runs newer
+                          WHERE newer.session_id = r.session_id AND newer.ordinal > r.ordinal)"""
+            ))
+            # Also discard stale tickets. Claim-before-submit favors a missed
+            # automatic continuation over repeating a side effect after a crash.
+            connection.execute("""UPDATE code_runs
+                SET error_details = json_remove(error_details, '$.fcc_restart_ticket')
+                WHERE json_type(error_details, '$.fcc_restart_ticket') IS NOT NULL""")
+            return tickets
+        return await self._run(claim, write=True)
+
+    async def waiting_quota_sessions(self) -> tuple[str, ...]:
+        return await self._run(
+            lambda connection: tuple(row[0] for row in connection.execute(
+                "SELECT r.session_id FROM code_runs r JOIN code_sessions s ON s.id = r.session_id "
+                "WHERE (r.status = 'running' OR (r.status = 'preparing' AND r.submission_started = 0 "
+                "AND json_extract(r.error_details, '$.fcc_new_turn_quota') IN ('offered','scheduled'))) "
+                "AND r.stop_requested = 0 AND s.status = 'ready' "
+                "AND json_extract(r.error_details, '$.fcc_waiting_quota') = 1"
+            )),
+            write=False,
+        )
 
     async def pending_deletions(self) -> tuple[CodeSession, ...]:
         return await self._run(
@@ -669,9 +780,16 @@ class SQLiteCodeStore:
                 (session_id,),
             ).fetchone()[0]
             prompts = _active_prompts(connection, session_id)
-            items = _by_ids(
-                connection, CodeItem, session_id, [prompt.id for prompt in prompts]
-            )
+            item_ids = [prompt.id for prompt in prompts]
+            if run is not None and run.status in ACTIVE_RUN_STATUSES:
+                run_user_rows = connection.execute(
+                    "SELECT id FROM code_items WHERE session_id = ? AND run_id = ? AND kind = 'user'",
+                    (session_id, run.id),
+                ).fetchall()
+                for row in run_user_rows:
+                    if row["id"] not in item_ids:
+                        item_ids.append(row["id"])
+            items = _by_ids(connection, CodeItem, session_id, item_ids)
             ids = {item.run_id for item in items}
             if run is not None:
                 ids.add(run.id)
@@ -736,8 +854,8 @@ class SQLiteCodeStore:
         return await self._run(
             lambda connection: (
                 connection.execute(
-                    "SELECT 1 FROM code_runs WHERE session_id = ? AND native_turn_id = ?",
-                    (session_id, turn_id),
+                    "SELECT 1 FROM code_runs WHERE session_id = ? AND (native_turn_id = ? OR previous_native_turn_id = ?)",
+                    (session_id, turn_id, turn_id),
                 ).fetchone()
                 is not None
             ),
@@ -763,19 +881,13 @@ class SQLiteCodeStore:
             previous = _session(connection, session.id)
             if previous.status != "ready":
                 raise CodeConflictError("This session is being deleted.")
-            if (previous.model, previous.reasoning_effort, previous.mode) != (
-                session.model,
-                session.reasoning_effort,
-                session.mode,
-            ):
-                _idle(connection, session.id)
             _write_session(connection, session, expected_revision, settings=True)
             return _session(connection, session.id)
 
         return await self._run(operation, write=True)
 
     async def admit_run(
-        self, session: CodeSession, run: CodeRun, item: CodeItem, expected_revision: int
+        self, session: CodeSession, run: CodeRun, item: CodeItem | None, expected_revision: int
     ) -> tuple[CodeSession, CodeRun]:
         def operation(connection: sqlite3.Connection) -> tuple[CodeSession, CodeRun]:
             previous = _session(connection, session.id)
@@ -806,7 +918,7 @@ class SQLiteCodeStore:
                 (session.id,),
             ).fetchone()[0]
             admitted = run.model_copy(update={"ordinal": ordinal})
-            if (
+            if item is not None and (
                 item.session_id != session.id
                 or item.run_id != run.id
                 or item.id != run.id
@@ -816,7 +928,8 @@ class SQLiteCodeStore:
                     "The submitted message belongs to different work."
                 )
             _insert(connection, "code_runs", admitted)
-            _insert(connection, "code_items", item)
+            if item is not None:
+                _insert(connection, "code_items", item)
             return _session(connection, session.id), admitted
 
         return await self._run(operation, write=True)

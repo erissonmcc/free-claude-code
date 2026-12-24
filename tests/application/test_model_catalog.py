@@ -4,6 +4,7 @@ from free_claude_code.application.model_catalog import (
     CatalogModel,
     catalog_wire_slug_for_ref,
     read_model_catalog,
+    visible_model_catalog,
 )
 from free_claude_code.application.model_metadata import ProviderModelInfo
 from free_claude_code.application.ports import ModelCatalogSnapshot

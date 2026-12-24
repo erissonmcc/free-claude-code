@@ -7,6 +7,8 @@ from free_claude_code.core.anthropic.stream_contracts import parse_sse_text
 from free_claude_code.core.json_types import JsonValue
 from free_claude_code.core.openai_responses import is_client_search
 
+from free_claude_code.core.visual_preview_delivery import VISUAL_TOOLS
+
 from .stream_frames import frame_data, replace_frame_data
 
 type CallKey = int | str
@@ -47,8 +49,9 @@ def _client_call(item: Mapping[str, object]) -> bool:
 class ToolCallBuffer:
     """Select complete groups in source order, without owning public delivery."""
 
-    def __init__(self, wire_api: Literal["messages", "responses"]) -> None:
+    def __init__(self, wire_api: Literal["messages", "responses"], *, visual_preview: bool = False) -> None:
         self._wire_api = wire_api
+        self._visual_preview = visual_preview
         self._frames: list[str] = []
         self._calls: set[CallKey] = set()
         self._pending: set[CallKey] = set()
@@ -75,6 +78,7 @@ class ToolCallBuffer:
                     kind == "content_block_start"
                     and isinstance(block, Mapping)
                     and block.get("type") == "tool_use"
+                    and not (self._visual_preview and isinstance(block.get("name"),str) and block["name"] in VISUAL_TOOLS)
                 ):
                     self._begin_call(index)
                 elif kind == "content_block_stop":

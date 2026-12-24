@@ -2,6 +2,8 @@
 
 import json
 from collections.abc import Mapping, Sequence
+from pathlib import Path
+from urllib.parse import urlsplit
 
 from free_claude_code.application.model_catalog import (
     CatalogModel,
@@ -69,6 +71,7 @@ def prepare_codex_launch(
     base_env: Mapping[str, str],
     args: Sequence[str],
     files: LaunchResources,
+    work_visual_key: str | None = None,
 ) -> PreparedLaunch:
     catalog_path = files.write_json(
         "model-catalog.json", build_codex_model_catalog(models)
@@ -77,6 +80,25 @@ def prepare_codex_launch(
         api_url=proxy_root_url,
         model=catalog_wire_slug_for_ref(models, model),
     )
+    # The app-server launcher is independent of the terminal fcc-codex wrapper.
+    # Keep its local media opt-in private and confined to a loopback FCC server.
+    local_env: dict[str, str] = {"FCC_CODEX_CHILDREN": "1"}
+    if urlsplit(proxy_root_url).hostname in ("127.0.0.1", "localhost", "::1"):
+        try:
+            local_key = (Path.home() / ".fcc/local-video-client-key").read_text().strip()
+        except OSError:
+            local_key = ""
+        if local_key:
+            local_env["FCC_LOCAL_VIDEO_KEY"] = local_key
+            header_env = '"X-FCC-Local-Video"="FCC_LOCAL_VIDEO_KEY"'
+            if work_visual_key:
+                local_env["FCC_WORK_VISUAL_KEY"] = work_visual_key
+                header_env += ',"X-FCC-Work-Visual"="FCC_WORK_VISUAL_KEY"'
+            configuration.extend(["-c", "model_providers.fcc.env_http_headers={" + header_env + "}"])
+            # The local gateway advertises its own media functions for Astra 6.3.
+            # Avoid offering the legacy MCP alongside them in this FCC process.
+            if "gpt-6.3-astra" in model.lower():
+                configuration.extend(["-c", "mcp_servers.video_inspector.enabled=false"])
     return PreparedLaunch(
         [
             binary_path,
@@ -88,7 +110,8 @@ def prepare_codex_launch(
         client_environment(
             base_env,
             proxy_root_url=proxy_root_url,
-            remove_keys=tuple(_STRIPPED_CODEX_ENV_KEYS),
+            remove_keys=(*_STRIPPED_CODEX_ENV_KEYS, "FCC_LOCAL_VIDEO_KEY", "FCC_WORK_VISUAL_KEY"),
             remove_prefixes=("OPENAI_",),
+            updates=local_env,
         ),
     )

@@ -1,7 +1,8 @@
 """Process-wide best-effort plain-text token estimation."""
 
 from importlib import resources
-from threading import Lock
+from threading import Lock, Timer
+from time import monotonic
 from typing import Protocol
 
 from loguru import logger
@@ -55,15 +56,50 @@ class _Uninitialized:
 
 _ENCODER: _TokenEncoder | _Uninitialized | None = _Uninitialized()
 _ENCODER_LOCK = Lock()
+_ENCODER_IDLE_SECONDS = 300.0
+_ENCODER_LAST_USED = 0.0
+_ENCODER_TIMER: Timer | None = None
+
+
+def _schedule_encoder_expiry(delay: float) -> None:
+    global _ENCODER_TIMER
+    timer = Timer(delay, _expire_idle_encoder)
+    timer.daemon = True
+    _ENCODER_TIMER = timer
+    timer.start()
+
+
+def _expire_idle_encoder() -> None:
+    global _ENCODER, _ENCODER_TIMER
+    with _ENCODER_LOCK:
+        _ENCODER_TIMER = None
+        if _ENCODER is None or isinstance(_ENCODER, _Uninitialized):
+            return
+        remaining = _ENCODER_IDLE_SECONDS - (monotonic() - _ENCODER_LAST_USED)
+        if remaining > 0:
+            _schedule_encoder_expiry(remaining)
+        else:
+            # Callers already using the encoder retain their own strong reference.
+            _ENCODER = _Uninitialized()
+
 
 
 def initialize_token_estimation() -> _TokenEncoder | None:
-    """Initialize once from local data; server startup runs this in a worker."""
-    global _ENCODER
+    """Load on demand from local data; release the cache after idle time."""
+    global _ENCODER, _ENCODER_LAST_USED
     with _ENCODER_LOCK:
         if isinstance(_ENCODER, _Uninitialized):
             _ENCODER = _load_encoder()
+        if _ENCODER is not None:
+            _ENCODER_LAST_USED = monotonic()
+            if _ENCODER_TIMER is None:
+                _schedule_encoder_expiry(_ENCODER_IDLE_SECONDS)
         return _ENCODER
+
+
+def warm_token_estimation() -> None:
+    """Prepare in a worker without keeping an encoder in a completed Task."""
+    initialize_token_estimation()
 
 
 def estimate_text_tokens(text: str) -> int:

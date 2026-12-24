@@ -31,6 +31,17 @@ class CatalogModel:
     input_modalities: frozenset[ModelInputModality] | None = None
     context_window_tokens: int | None = None
     max_output_tokens: int | None = None
+    persistent_minutes: int | None = None
+
+    @property
+    def codex_context_window(self) -> int | None:
+        if self.provider_model_ref == "openai/gpt-6.3-astra":
+            return 400_000
+        return self.context_window_tokens if (self.context_window_tokens or 0) > 0 else None
+
+    @property
+    def is_astra_63(self) -> bool:
+        return self.provider_model_ref.rsplit("/", 1)[-1].lower() == "gpt-6.3-astra"
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +108,10 @@ def read_model_catalog(
         ),
         default_model_id=models[settings.model].wire_slug,
     )
+
+
+def visible_model_catalog(catalog: ModelCatalog, settings: Settings) -> ModelCatalog:
+    return catalog
 
 
 def _catalog_model(ref: str, info: ProviderModelInfo | None) -> CatalogModel:

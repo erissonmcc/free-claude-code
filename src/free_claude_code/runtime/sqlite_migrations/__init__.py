@@ -20,6 +20,10 @@ from . import (
     v0009_cache_baseline,
     v0010_cache_endpoint_scope,
     v0011_vertex_cached_contents,
+    v0012_screen_continuation,
+    v0013_code_service_tier,
+    v0014_active_work,
+    v0015_code_items_user_index,
 )
 
 MIGRATIONS: tuple[tuple[int, Callable[[sqlite3.Connection], None]], ...] = (
@@ -34,4 +38,8 @@ MIGRATIONS: tuple[tuple[int, Callable[[sqlite3.Connection], None]], ...] = (
     (9, v0009_cache_baseline.upgrade),
     (10, v0010_cache_endpoint_scope.upgrade),
     (11, v0011_vertex_cached_contents.upgrade),
+    (12, v0012_screen_continuation.upgrade),
+    (13, v0013_code_service_tier.upgrade),
+    (14, v0014_active_work.upgrade),
+    (15, v0015_code_items_user_index.upgrade),
 )

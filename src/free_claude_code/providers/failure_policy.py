@@ -2,6 +2,7 @@
 
 import json
 import ssl
+import sys
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import replace
@@ -9,7 +10,6 @@ from typing import Any
 
 import httpx
 import httpx2
-import openai
 
 from free_claude_code.core.anthropic.errors import anthropic_status_for_error_type
 from free_claude_code.core.diagnostics import (
@@ -63,6 +63,18 @@ class RetryableProviderProtocolError(RuntimeError):
 
 class RetryableToolProtocolError(RetryableProviderProtocolError):
     """A malformed tool response whose continuation still requires tools."""
+
+
+def _is_openai_error(exc: BaseException, *names: str) -> bool:
+    """Inspect SDK exception types only when the SDK is already loaded."""
+    sdk = sys.modules.get("openai")
+    if sdk is None:
+        return False
+    return any(
+        isinstance(error_type := getattr(sdk, name, None), type)
+        and isinstance(exc, error_type)
+        for name in names
+    )
 
 
 def classify_provider_failure(
@@ -178,7 +190,7 @@ def retryable_transient_status(exc: BaseException) -> int | None:
         return None
     if _reported_status(exc) == 413:
         return None
-    if isinstance(exc, openai.RateLimitError):
+    if _is_openai_error(exc, "RateLimitError"):
         return 429
     if isinstance(exc, httpx.HTTPStatusError):
         status = exc.response.status_code
@@ -230,16 +242,11 @@ def is_retryable_provider_error(exc: BaseException) -> bool:
         return False
     if isinstance(exc, ExecutionFailure):
         return exc.retryable
-    if isinstance(
-        exc,
-        openai.AuthenticationError
-        | openai.PermissionDeniedError
-        | openai.BadRequestError,
-    ):
+    if _is_openai_error(exc, "AuthenticationError", "PermissionDeniedError", "BadRequestError"):
         return False
     if retryable_transient_status(exc) is not None:
         return True
-    return isinstance(
+    return _is_openai_error(exc, "APITimeoutError", "APIConnectionError") or isinstance(
         exc,
         (
             TimeoutError,
@@ -250,8 +257,6 @@ def is_retryable_provider_error(exc: BaseException) -> bool:
             httpx2.RemoteProtocolError,
             httpx.NetworkError,
             httpx2.NetworkError,
-            openai.APITimeoutError,
-            openai.APIConnectionError,
             RetryableProviderProtocolError,
         ),
     )
@@ -263,11 +268,11 @@ def is_retryable_stream_error(exc: BaseException) -> bool:
         return True
     if isinstance(exc, ExecutionFailure):
         return exc.retryable
-    if isinstance(exc, openai.AuthenticationError | openai.BadRequestError):
+    if _is_openai_error(exc, "AuthenticationError", "BadRequestError"):
         return False
     if retryable_transient_status(exc) is not None:
         return True
-    return isinstance(
+    return _is_openai_error(exc, "APITimeoutError", "APIConnectionError") or isinstance(
         exc,
         (
             TimeoutError,
@@ -278,8 +283,6 @@ def is_retryable_stream_error(exc: BaseException) -> bool:
             httpx2.RemoteProtocolError,
             httpx.NetworkError,
             httpx2.NetworkError,
-            openai.APITimeoutError,
-            openai.APIConnectionError,
         ),
     )
 
@@ -320,13 +323,13 @@ def provider_error_message(
         if read_timeout_s is not None:
             return f"Provider request timed out after {read_timeout_s:g}s."
         return "Request timed out."
-    if isinstance(exc, openai.RateLimitError):
+    if _is_openai_error(exc, "RateLimitError"):
         return _RATE_LIMIT_MESSAGE
-    if isinstance(exc, openai.AuthenticationError):
+    if _is_openai_error(exc, "AuthenticationError"):
         return _AUTHENTICATION_MESSAGE
-    if isinstance(exc, openai.PermissionDeniedError):
+    if _is_openai_error(exc, "PermissionDeniedError"):
         return _PERMISSION_MESSAGE
-    if isinstance(exc, openai.BadRequestError):
+    if _is_openai_error(exc, "BadRequestError"):
         return _INVALID_REQUEST_MESSAGE
     return safe_exception_message(exc)
 
@@ -354,17 +357,17 @@ def _classify_provider_failure(
         return _failure(FailureKind.AUTHENTICATION, 401, _AUTHENTICATION_MESSAGE, False)
     if provider_authentication_status(exc) == 403:
         return _failure(FailureKind.PERMISSION, 403, _PERMISSION_MESSAGE, False)
-    if isinstance(exc, openai.RateLimitError):
+    if _is_openai_error(exc, "RateLimitError"):
         return _failure(FailureKind.RATE_LIMIT, 429, _RATE_LIMIT_MESSAGE, True)
-    if isinstance(exc, openai.BadRequestError):
+    if _is_openai_error(exc, "BadRequestError"):
         return _failure(
             FailureKind.INVALID_REQUEST, 400, _INVALID_REQUEST_MESSAGE, False
         )
-    if isinstance(exc, openai.APITimeoutError):
+    if _is_openai_error(exc, "APITimeoutError"):
         return _failure(FailureKind.TIMEOUT, 500, _stable_upstream(500), True)
-    if isinstance(exc, openai.APIConnectionError):
+    if _is_openai_error(exc, "APIConnectionError"):
         return _failure(FailureKind.UNAVAILABLE, 500, _stable_upstream(500), True)
-    if isinstance(exc, openai.InternalServerError):
+    if _is_openai_error(exc, "InternalServerError"):
         status = retryable_transient_status(exc) or getattr(exc, "status_code", None)
         if is_transient_overload_error(exc):
             return overloaded_provider_failure()
@@ -376,7 +379,7 @@ def _classify_provider_failure(
                 True,
             )
         return _failure(FailureKind.UPSTREAM, 500, _stable_upstream(500), True)
-    if isinstance(exc, openai.APIError):
+    if _is_openai_error(exc, "APIError"):
         status = retryable_transient_status(exc)
         if status == 429:
             return _failure(FailureKind.RATE_LIMIT, 429, _RATE_LIMIT_MESSAGE, True)

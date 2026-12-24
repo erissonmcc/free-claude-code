@@ -5,12 +5,15 @@ import hashlib
 import json
 import os
 import shutil
+import secrets
 import signal
 import subprocess
 import uuid
 from collections.abc import Mapping
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field, replace
+from pathlib import Path
+from urllib.parse import quote
 
 from free_claude_code.application.code_sessions.models import (
     CodeCatalog,
@@ -47,6 +50,22 @@ from .codex_protocol import (
 )
 
 
+_FCC_IMAGE_GUIDANCE = (
+    "To show an image directly in the chat, embed it on its own Markdown line as "
+    "`![description](URL)`. One image is supported; consecutive images form a gallery. "
+    "For an existing or generated raster image in the workspace, use "
+    "`http://127.0.0.1:8082/admin/api/code/files/preview/<root_b64>/<relative_path>`. "
+    "Replace root_b64 with the URL-safe Base64 encoding of the absolute project directory "
+    "(UTF-8, no padding or line breaks), and URL-encode each segment of the file path "
+    "relative to that directory. Use a real PNG, JPEG, GIF, or WebP file in the project "
+    "and verify the preview URL returns the image before replying. "
+    "For web images, use verified direct HTTPS image URLs from available tools such as "
+    "`image_search`. Do not invent URLs. Include images when requested or when they help "
+    "answer the user. For images grouped vertically in one gallery, emit one Markdown "
+    "fenced block named `images-column` containing a JSON array of objects with `url` and `alt`."
+)
+
+
 class CodexAppServer:
     def __init__(
         self,
@@ -64,6 +83,7 @@ class CodexAppServer:
         self.thread_id: str | None = None
         self._owned_threads: set[str] = set()
         self._command, self._env, self._cwd, self._sink = command, dict(env), cwd, sink
+        self.work_visual_key = self._env.get("FCC_WORK_VISUAL_KEY")
         self._model_slugs = dict(model_slugs or {})
         self._fingerprints = dict(fingerprints or {})
         self._reasoning = dict(reasoning or {})
@@ -135,9 +155,22 @@ class CodexAppServer:
             and self._fingerprints.get(selection.model) == selection.configuration_key
         )
 
+    def _developer_instructions_with_memory(self) -> str:
+        from free_claude_code.runtime.global_memory import build_global_digest
+
+        digest = build_global_digest()
+        if not digest:
+            return _FCC_IMAGE_GUIDANCE
+        return f"{_FCC_IMAGE_GUIDANCE}\n\n{digest}"
+
     async def create_thread(self) -> NativeThread:
         response = await self.rpc(
-            "thread/start", {"cwd": self._cwd, "modelProvider": "fcc"}
+            "thread/start",
+            {
+                "cwd": self._cwd,
+                "modelProvider": "fcc",
+                "developerInstructions": self._developer_instructions_with_memory(),
+            },
         )
         native = self._thread_with_permissions(response)
         self.thread_id = native.id
@@ -146,7 +179,12 @@ class CodexAppServer:
     async def resume_thread(self, thread_id: str) -> NativeThread:
         response = await self.rpc(
             "thread/resume",
-            {"threadId": thread_id, "cwd": self._cwd, "modelProvider": "fcc"},
+            {
+                "threadId": thread_id,
+                "cwd": self._cwd,
+                "modelProvider": "fcc",
+                "developerInstructions": self._developer_instructions_with_memory(),
+            },
         )
         native = self._thread_with_permissions(response)
         self.thread_id = native.id
@@ -170,36 +208,116 @@ class CodexAppServer:
         _permission_settings("config", defaults)
         return replace(self._protocol.history(response), permission_defaults=defaults)
 
-    async def start_turn(
+    def _turn_params(
         self,
+        thread_id: str,
         text: str,
         selection: HarnessSelection,
         client_id: str,
         permission_defaults: JsonObject,
-    ) -> str:
+        *,
+        image_paths: tuple[Path, ...] = (),
+    ) -> JsonObject:
         model = self._model_slugs.get(selection.model)
-        if not self.thread_id or model is None:
+        if not thread_id or model is None:
             raise CodeUnavailableError(
                 "Codex is not prepared for the selected FCC model."
             )
+        quick = text.startswith("/fast ") and bool(text[6:].strip())
+        if quick:
+            text = text[6:].lstrip()
         params: JsonObject = {
-            "threadId": self.thread_id,
-            "input": [{"type": "text", "text": text}],
-            "clientUserMessageId": client_id,
+            "threadId": thread_id,
+            "input": [
+                {"type": "text", "text": text},
+                *({"type": "localImage", "path": str(path)} for path in image_paths),
+            ] if text or image_paths else [],
+            **({"clientUserMessageId": client_id} if text or image_paths else {}),
             "model": model,
             **_permission_settings(selection.mode, permission_defaults),
         }
         if self._reasoning.get(selection.model, True):
             off = selection.reasoning_effort == "off"
             params["summary"] = "none" if off else "auto"
-            params["effort"] = "none" if off else selection.reasoning_effort
+            params["effort"] = "none" if off else "low" if quick else selection.reasoning_effort
+        if model.startswith("openai/"):
+            params["serviceTier"] = (
+                "priority"
+                if selection.service_tier in {"fast", "priority"}
+                else None
+            )
+        return params
+
+    async def start_turn(
+        self,
+        text: str,
+        selection: HarnessSelection,
+        client_id: str,
+        permission_defaults: JsonObject,
+        *,
+        image_paths: tuple[Path, ...] = (),
+    ) -> str:
+        params = self._turn_params(
+            self.thread_id or "", text, selection, client_id, permission_defaults,
+            image_paths=image_paths,
+        )
         result = await self.rpc("turn/start", params)
         turn_id = string_value(object_value(result.get("turn")).get("id"))
         if not turn_id:
             raise CodeUnavailableError(
                 "Codex did not return a turn ID; input was not resent."
             )
+        if text and self.thread_id:
+            from free_claude_code.runtime.global_memory import schedule_conversation_digest
+
+            schedule_conversation_digest(self.thread_id, [{"role": "user", "content": text}])
         return turn_id
+
+    async def continue_subagent_turn(
+        self,
+        thread_id: str,
+        selection: HarnessSelection,
+        permission_defaults: JsonObject,
+    ) -> str:
+        if thread_id not in self._owned_threads and not await self._owns_thread(thread_id):
+            raise CodeConflictError("Subagent thread does not belong to this session.")
+        params = self._turn_params(thread_id, "", selection, "", permission_defaults)
+        try:
+            result = await self.rpc("turn/start", params)
+        except (CodeConflictError, NativeHistoryMissing):
+            # After a restart or unload, reattach the owned child thread without
+            # overwriting self.thread_id before starting the continuation turn.
+            await self.rpc(
+                "thread/resume",
+                {"threadId": thread_id, "cwd": self._cwd, "modelProvider": "fcc"},
+                pending_operation="subagent/resume",
+            )
+            self._owned_threads.add(thread_id)
+            result = await self.rpc("turn/start", params)
+        turn_id = string_value(object_value(result.get("turn")).get("id"))
+        if not turn_id:
+            raise CodeUnavailableError(
+                "Codex did not return a turn ID for subagent continuation."
+            )
+        return turn_id
+
+    async def steer_turn(
+        self, turn_id: str, operation_id: str, text: str, *, image_paths: tuple[Path, ...] = (),
+    ) -> None:
+        response = await self.rpc(
+            "turn/steer",
+            {
+                "threadId": self.thread_id,
+                "expectedTurnId": turn_id,
+                "clientUserMessageId": operation_id,
+                "input": [
+                    {"type": "text", "text": text},
+                    *({"type": "localImage", "path": str(path)} for path in image_paths),
+                ],
+            },
+        )
+        if response.get("turnId") != turn_id:
+            raise CodeUnavailableError("Codex did not confirm steering the active turn.")
 
     async def interrupt(self, turn_id: str) -> None:
         await self.rpc(
@@ -224,7 +342,9 @@ class CodexAppServer:
     async def delete_thread(self, thread_id: str) -> None:
         await self.rpc("thread/delete", {"threadId": thread_id})
 
-    async def rpc(self, method: str, params: JsonObject) -> JsonObject:
+    async def rpc(
+        self, method: str, params: JsonObject, *, pending_operation: str | None = None
+    ) -> JsonObject:
         if not self._alive:
             raise CodeUnavailableError("The Codex connection is closed.")
         request_id = f"fcc-{uuid.uuid4()}"
@@ -233,7 +353,7 @@ class CodexAppServer:
         future.add_done_callback(
             lambda value: value.exception() if not value.cancelled() else None
         )
-        self._pending[request_id] = method, future
+        self._pending[request_id] = pending_operation or method, future
         try:
             await self._write({"id": request_id, "method": method, "params": params})
             async with asyncio.timeout(30):
@@ -328,6 +448,7 @@ class CodexAppServer:
                 if operation in {
                     "thread/read",
                     "thread/resume",
+                    "subagent/resume",
                     "thread/delete",
                 } and any(
                     phrase in message.lower()
@@ -436,13 +557,24 @@ class CodexAppServer:
     async def _dispatch(self) -> None:
         while (event := await self._queue.get()) is not None:
             review = event.item is not None and event.item.kind == "auto_review"
+            subagent_failed_turn = (
+                event.kind == "turn_completed" and event.status == "failed"
+            )
             if (
                 event.thread_id is not None
                 and event.thread_id != self.thread_id
-                and (review or (event.kind == "notice" and event.message))
+                and (
+                    review
+                    or subagent_failed_turn
+                    or (event.kind == "notice" and event.message)
+                )
                 and await self._owns_thread(event.thread_id)
             ):
-                if review and event.item is not None:
+                if subagent_failed_turn:
+                    event = replace(
+                        event, raw={**event.raw, "fcc_owned_subagent": True}
+                    )
+                elif review and event.item is not None:
                     identity = json.dumps(
                         [event.thread_id, event.item.raw["reviewId"]],
                         separators=(",", ":"),
@@ -588,13 +720,24 @@ class _CodexSelection:
     fingerprints: dict[str, str]
     reasoning_effort: str | None
     mode: CodeMode
+    service_tier: str | None = None
 
-    async def open(self, cwd: str, sink: EventSink) -> CodexAppServer:
+    async def open(
+        self, cwd: str, sink: EventSink, *, session_id: str | None = None
+    ) -> CodexAppServer:
         resources = ExitStack()
         try:
+            clean_session = (
+                session_id.strip() if session_id and session_id.strip() else None
+            )
+            proxy_root_url = (
+                f"{self.proxy_root_url.rstrip('/')}/s/{quote(clean_session, safe='')}"
+                if clean_session is not None
+                else self.proxy_root_url
+            )
             prepared = prepare_codex_launch(
                 binary_path=self.binary_path,
-                proxy_root_url=self.proxy_root_url,
+                proxy_root_url=proxy_root_url,
                 model=self.model,
                 models=self.models,
                 base_env=self.base_env,
@@ -603,9 +746,12 @@ class _CodexSelection:
                     "features.default_mode_request_user_input=true",
                     "-c",
                     "tools.experimental_request_user_input.enabled=true",
+                    "-c",
+                    "tools.update_plan.enabled=true",
                     "app-server",
                 ],
                 files=LaunchResources(resources),
+                work_visual_key=secrets.token_urlsafe(32) if clean_session else None,
             )
             connection = CodexAppServer(
                 prepared.command,
@@ -655,7 +801,12 @@ class CodexHarnessFactory:
         )
 
     async def prepare(
-        self, model: str, reasoning_effort: str | None, mode: CodeMode
+        self,
+        model: str,
+        reasoning_effort: str | None,
+        mode: CodeMode,
+        service_tier: str | None = None,
+        *, persistent_minutes: int | None = None,
     ) -> _CodexSelection:
         binary = self._binary or shutil.which("codex")
         if binary is None:
@@ -663,6 +814,14 @@ class CodexHarnessFactory:
         snapshot = await self._runtime.wait_for_catalog()
         settings = snapshot.settings
         models = read_model_catalog(snapshot, settings).models
+        if persistent_minutes is not None:
+            if reasoning_effort != "persistent" or not 1 <= persistent_minutes <= 1440:
+                raise CodeValidationError("Prazo persistente inválido.")
+            models = tuple(
+                replace(entry, persistent_minutes=persistent_minutes)
+                if entry.provider_model_ref == model else entry
+                for entry in models
+            )
         projected = project_codex_models(models)
         selected = next(
             (
@@ -699,6 +858,7 @@ class CodexHarnessFactory:
             fingerprints=fingerprints,
             reasoning_effort=effort,
             mode=mode,
+            service_tier="priority" if service_tier in {"fast", "priority"} else None,
         )
 
     async def open_history(self, cwd: str, sink: EventSink) -> CodexAppServer:
@@ -721,17 +881,18 @@ class CodexHarnessFactory:
 def _model_option(entry: CodexModel) -> CodeModel:
     model = entry.model
     provider_id, model_name = split_provider_model_ref(model.provider_model_ref)
+    base_efforts = tuple(
+        "off" if effort == "none" else effort for effort in entry.reasoning_levels
+    ) or ("off",)
+    efforts = ("instant",) + tuple(e for e in base_efforts if e != "instant")
     return CodeModel(
         id=model.provider_model_ref,
         display_name=model.display_name,
         provider_id=provider_id,
         model_name=model_name,
-        reasoning_efforts=tuple(
-            "off" if effort == "none" else effort for effort in entry.reasoning_levels
-        )
-        or ("off",),
+        reasoning_efforts=efforts,
         default_reasoning_effort=entry.default_reasoning_level or "off",
-        context_window_tokens=model.context_window_tokens,
+        context_window_tokens=model.codex_context_window,
     )
 
 

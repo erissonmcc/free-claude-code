@@ -652,7 +652,7 @@ class Settings(BaseModel):
     )
     # ==================== Context Management ====================
     context_management_enabled: bool = Field(
-        default=True, validation_alias="FCC_CONTEXT_MANAGEMENT_ENABLED"
+        default=False, validation_alias="FCC_CONTEXT_MANAGEMENT_ENABLED"
     )
     google_cache_prices: Annotated[
         tuple[GoogleCachePrice, ...], BeforeValidator(decode_google_cache_prices)
@@ -673,13 +673,13 @@ class Settings(BaseModel):
         default=8192, gt=0, validation_alias="FCC_CONTEXT_RESPONSE_RESERVE_TOKENS"
     )
     context_min_recent_messages: int = Field(
-        default=6, gt=0, validation_alias="FCC_CONTEXT_MIN_RECENT_MESSAGES"
+        default=12, gt=0, validation_alias="FCC_CONTEXT_MIN_RECENT_MESSAGES"
     )
     context_max_tool_result_tokens: int = Field(
-        default=20000, gt=0, validation_alias="FCC_CONTEXT_MAX_TOOL_RESULT_TOKENS"
+        default=16000, gt=0, validation_alias="FCC_CONTEXT_MAX_TOOL_RESULT_TOKENS"
     )
     context_summary_target_tokens: int = Field(
-        default=2048, gt=0, validation_alias="FCC_CONTEXT_SUMMARY_TARGET_TOKENS"
+        default=4096, gt=0, validation_alias="FCC_CONTEXT_SUMMARY_TARGET_TOKENS"
     )
     context_max_compaction_passes: int = Field(
         default=3, gt=0, validation_alias="FCC_CONTEXT_MAX_COMPACTION_PASSES"

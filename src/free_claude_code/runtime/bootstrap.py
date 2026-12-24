@@ -1,5 +1,6 @@
 """Single production composition root for the FCC server."""
 
+import asyncio
 import os
 from functools import partial
 from pathlib import Path
@@ -91,17 +92,23 @@ def build_asgi_app(
         ),
         model_catalog_publisher=CodexModelCatalogPublisher(),
     )
+
+    http_ready = asyncio.Event()
     code_service = CodeService(
         SQLiteCodeStore(database),
         {
             "codex": CodexHarnessFactory(provider_manager),
             "claude": ClaudeAgentHarnessFactory(provider_manager),
         },
+        quota_resume_delay=openai_auth.quota_resume_delay,
+        new_turn_quota=openai_auth.new_turn_quota,
+        restart_ready=http_ready,
     )
     runtime = ApplicationRuntime(
         provider_manager,
         configuration=ConfigurationService(ManagedConfigStore()),
         code_service=code_service,
+        http_ready=http_ready,
         database=database,
         transcriber=None,
         transcriber_factory=_create_transcriber,

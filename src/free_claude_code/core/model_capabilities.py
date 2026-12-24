@@ -8,3 +8,4 @@ class ModelInputModality(StrEnum):
 
     TEXT = "text"
     IMAGE = "image"
+    AUDIO = "audio"

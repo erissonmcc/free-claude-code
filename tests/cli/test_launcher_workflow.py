@@ -132,6 +132,12 @@ def test_help_does_not_bypass_failed_setup(
     assert not launch_capture.commands
 
 
+@pytest.mark.parametrize("args", [[], ["session-id", "--model", "sonnet"]])
+def test_claude_resume_alias(args: list[str], launch_capture: LaunchCapture) -> None:
+    launch("claude", ["resume", *args])
+    assert launch_capture.commands[0][1:] == ["--resume", *args]
+
+
 @pytest.mark.parametrize("name", HARNESSES)
 def test_native_inputs_are_forwarded_without_fcc_model_or_command_policy(
     name: str, launch_capture: LaunchCapture

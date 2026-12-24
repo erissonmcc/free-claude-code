@@ -31,6 +31,22 @@ def test_restore_compact_history_injects_native_turns_from_system_context() -> N
     assert restored["system"] == [{"type": "text", "text": "contexto "}]
 
 
+def test_restore_compact_history_accepts_initial_prompt_plus_recent_window() -> None:
+    history = [
+        {"role": "user" if index % 2 == 0 else "assistant", "content": f"turn {index}"}
+        for index in range(16)
+    ]
+    body = {
+        "model": "test-model",
+        "system": _marker(history),
+        "messages": [{"role": "user", "content": "Pedido atual"}],
+    }
+
+    restored = restore_compact_history(body)
+
+    assert restored["messages"] == [*history, {"role": "user", "content": "Pedido atual"}]
+
+
 def test_restore_compact_history_strips_marker_from_message_content() -> None:
     history = [{"role": "assistant", "content": "Resposta anterior"}]
     body = {

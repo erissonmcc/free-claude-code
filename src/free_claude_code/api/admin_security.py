@@ -82,6 +82,22 @@ def is_admin_authenticated(request: Request) -> bool:
     )
 
 
+def require_local_account_usage_admin(request: Request) -> None:
+    """Account-email lists are local-only even for an authenticated hosted Admin."""
+    client_host = request.client.host if request.client else None
+    if not (
+        _is_loopback_host(client_host)
+        and _authority_is_local(request.headers.get("host"))
+        and _origin_is_local(request.headers.get("origin"))
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Local Admin access required",
+            headers={"Cache-Control": "no-store"},
+        )
+    require_loopback_admin(request)
+
+
 def require_loopback_admin(request: Request) -> None:
     """Allow local Admin access or authenticated access to a hosted instance."""
     if not is_admin_authenticated(request):

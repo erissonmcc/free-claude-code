@@ -243,6 +243,18 @@ async def test_concurrent_models_keep_independent_limits():
         await instance.cleanup()
 
 
+async def test_fixed_custom_models_advertise_configured_context_window():
+    instance = provider(
+        definition(model_ids=("gemini-4-hydrogen-low",), context_window_tokens=700_000)
+    )
+    try:
+        models = await instance.list_model_infos()
+        assert len(models) == 1
+        assert next(iter(models)).context_window_tokens == 700_000
+    finally:
+        await instance.cleanup()
+
+
 def definition(**changes):
     return CustomProviderDefinition.model_validate(
         {

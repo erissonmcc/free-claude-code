@@ -1,6 +1,9 @@
 """ChatGPT Codex provider backed by shared SDK Responses execution."""
 
 import asyncio
+import importlib.util
+import re
+import subprocess
 import sys
 import uuid
 from collections.abc import AsyncIterator, Mapping
@@ -31,6 +34,8 @@ from free_claude_code.providers.model_listing import (
 )
 from free_claude_code.providers.openai_client import OpenAIRequestClient
 from free_claude_code.providers.openai_responses import OpenAIResponsesTransport
+from free_claude_code.providers.openai_responses.local_skills import decode_workspace
+from free_claude_code.providers.openai_responses.local_video import enabled as local_video_enabled
 from free_claude_code.providers.request_recovery import RequestRecovery
 
 from .auth import OpenAIAuthManager
@@ -41,6 +46,14 @@ try:
     FCC_VERSION = version("free-claude-code")
 except PackageNotFoundError:
     FCC_VERSION = "dev"
+
+
+_HTTP2_AVAILABLE = importlib.util.find_spec("h2") is not None
+_CODEX_POOL_LIMITS = httpx2.Limits(
+    max_connections=100,
+    max_keepalive_connections=20,
+    keepalive_expiry=60.0,
+)
 
 
 class OpenAICodexProvider(BaseProvider):
@@ -65,7 +78,11 @@ class OpenAICodexProvider(BaseProvider):
         self._pool = (
             transport
             if transport is not None
-            else httpx2.AsyncHTTPTransport(proxy=config.proxy)
+            else httpx2.AsyncHTTPTransport(
+                proxy=config.proxy,
+                http2=_HTTP2_AVAILABLE,
+                limits=_CODEX_POOL_LIMITS,
+            )
         )
         timeout = httpx2.Timeout(
             config.http_read_timeout,
@@ -89,12 +106,20 @@ class OpenAICodexProvider(BaseProvider):
             omitted_request_fields=frozenset({"max_output_tokens", "metadata", "temperature"}),
         )
 
-    def _endpoint(self, *, session_id: str | None = None) -> CodexEndpointContext:
+    def _endpoint(
+        self, *, session_id: str | None = None, request_id: str | None = None,
+    ) -> CodexEndpointContext:
+        # Routes bind the authenticated request to the active FCC turn. The
+        # upstream session-id is cache affinity, not a local work-clock key.
+        from free_claude_code.providers.openai_responses.local_video import request_run, request_session
+
+        sid, rid = request_session(request_id), request_run(request_id)
         return CodexEndpointContext(
             self._auth,
             base_url=self._config.base_url,
             headers=self._client_headers,
             session_id=session_id,
+            wait_scope=(sid, rid, request_id) if sid and rid and request_id else None,
         )
 
     async def cleanup(self) -> None:
@@ -106,6 +131,7 @@ class OpenAICodexProvider(BaseProvider):
 
     async def _list_models_payload(self) -> Any:
         """Admit each catalog GET while borrowing request-scoped SDK credentials."""
+        client_version = await asyncio.to_thread(_model_list_client_version)
         execution = self._admission.start_execution()
         endpoint = RequestEndpoint(self._endpoint())
         request_client = OpenAIRequestClient(self._pool)
@@ -128,9 +154,7 @@ class OpenAICodexProvider(BaseProvider):
                     payload = await client.get(
                         "models",
                         cast_to=object,
-                        options={
-                            "params": {"client_version": _model_list_client_version()}
-                        },
+                        options={"params": {"client_version": client_version}},
                     )
                     await attempt.accept()
                     execution.succeed()
@@ -141,6 +165,10 @@ class OpenAICodexProvider(BaseProvider):
                     if scope is not None:
                         if await recovery.retry_authentication(
                             error, provider_authentication_status(error), scope.attempt
+                        ):
+                            continue
+                        if await recovery.retry_rate_limit_rotation(
+                            error, scope.attempt
                         ):
                             continue
                         if not scope.attempt.accepted:
@@ -179,9 +207,10 @@ class OpenAICodexProvider(BaseProvider):
             request_id=request_id,
             response_model=response_model or request.model,
             reasoning=reasoning,
-            endpoint_context=self._endpoint(session_id=str(uuid.uuid4())),
+            endpoint_context=self._endpoint(session_id=str(uuid.uuid4()), request_id=request_id),
             model_info=model_info,
             continuation=continuation,
+            local_video=local_video_enabled(request_headers),
         )
 
     def stream_responses(
@@ -196,21 +225,60 @@ class OpenAICodexProvider(BaseProvider):
         model_info: ProviderModelInfo | None = None,
         continuation: ContinuationSeed | None = None,
     ) -> AsyncIterator[str]:
+        # Keep Codex's cache affinity across successive tool calls. Never copy
+        # authentication headers from the downstream client.
+        headers = {k.lower(): v for k, v in (request_headers or {}).items()}
+        key = getattr(request, "prompt_cache_key", None)
+        session = headers.get("session-id") or headers.get("session_id") or key
+        forwarded = {}
+        if isinstance(session, str) and re.fullmatch(r"[a-zA-Z0-9_.:-]{1,128}", session):
+            forwarded["session-id"] = session
+            for name in ("thread-id", "x-codex-window-id"):
+                value = headers.get(name, "")
+                if re.fullmatch(r"[a-zA-Z0-9_.:-]{1,128}", value):
+                    forwarded[name] = value
+        local_tools = local_video_enabled(request_headers)
         return self._responses.stream_responses(
             request,
             input_tokens=input_tokens,
             request_id=request_id,
             response_model=response_model or request.model,
             reasoning=reasoning,
-            endpoint_context=self._endpoint(session_id=str(uuid.uuid4())),
+            endpoint_context=self._endpoint(
+                session_id=forwarded.get("session-id") or str(uuid.uuid4()), request_id=request_id,
+            ),
+            extra_headers=forwarded,
             continuation=continuation,
+            local_video=local_tools,
+            skill_workspace=decode_workspace(headers.get("x-fcc-skill-workspace")) if local_tools else None,
         )
 
 
 def _model_list_client_version() -> str:
-    """Return a Codex client version accepted by the ChatGPT catalog API."""
-    return "0.162.1"
+    """Use the installed Codex version, falling back to the FCC package version."""
+    try:
+        result = subprocess.run(
+            ["codex", "--version"], capture_output=True, text=True, check=True, timeout=3
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        pass
+    else:
+        match = re.fullmatch(
+            r"codex-cli (\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)",
+            result.stdout.strip(),
+        )
+        if match:
+            return match[1]
 
+    if FCC_VERSION == "dev":
+        return "0.0.0-dev"
+    parsed = Version(FCC_VERSION)
+    formatted = f"{parsed.major}.{parsed.minor}.{parsed.micro}"
+    if parsed.dev is not None:
+        formatted += f"-dev.{parsed.dev}"
+    if parsed.local is not None:
+        formatted += f"+{parsed.local}"
+    return formatted
 
 
 async def _endpoint_required() -> str:
@@ -250,7 +318,7 @@ def _model_infos(payload: Any) -> frozenset[ProviderModelInfo]:
                     }
                 ),
                 input_modalities=optional_input_modalities(
-                    model.get("input_modalities")
+                    model.get("input_modalities"), allow_audio=True
                 ),
                 context_window_tokens=optional_positive_int(
                     model.get("context_window")

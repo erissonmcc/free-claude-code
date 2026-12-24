@@ -683,6 +683,10 @@ def test_failed_rename_preserves_source_and_can_retry(tmp_path, monkeypatch):
     assert snapshot(old) == before
     initialize_database(target, old)
     before["code_runs"][0]["consumed_tokens"] = None
+    before["code_runs"][0]["previous_native_turn_id"] = None
+    before["code_runs"][0]["active_work_ms"] = None
+    before["code_runs"][0]["active_work_started_at"] = None
+    before["code_sessions"][0]["service_tier"] = None
     assert snapshot(target) == before
 
 
@@ -797,6 +801,10 @@ def test_messaging_schema_failure_rolls_back_without_changing_code_history(
         ).fetchall()
     initialize_database(target)
     before["code_runs"][0]["consumed_tokens"] = None
+    before["code_runs"][0]["previous_native_turn_id"] = None
+    before["code_runs"][0]["active_work_ms"] = None
+    before["code_runs"][0]["active_work_started_at"] = None
+    before["code_sessions"][0]["service_tier"] = None
     assert snapshot(target) == before
 
 

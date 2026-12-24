@@ -25,7 +25,9 @@ def _reasoning_options(
         ReasoningPreference.MEDIUM: "Medium",
         ReasoningPreference.HIGH: "High",
         ReasoningPreference.XHIGH: "X-High",
+        ReasoningPreference.PERSISTENT: "Persistent",
         ReasoningPreference.MAX: "Max",
+        ReasoningPreference.ULTRA: "Ultra",
     }
     return tuple(
         ConfigOptionSpec(preference.value, labels[preference])

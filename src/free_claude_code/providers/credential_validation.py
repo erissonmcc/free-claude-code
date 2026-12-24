@@ -79,6 +79,8 @@ _MODELS = _list_field("data")
 _PROBES = (
     # https://platform.claude.com/docs/en/api/models/list
     _Probe("anthropic", "/models?limit=1", _MODELS, _AUTH_401),
+    # https://developers.openai.com/api/reference/resources/models/methods/list
+    _Probe("openai_api", "/models", _MODELS, _AUTH_401),
     _Probe(
         "open_router",
         "/key",

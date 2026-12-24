@@ -18,7 +18,7 @@ from free_claude_code.application.readiness import InitializationWait
 from free_claude_code.config.settings import Settings
 from free_claude_code.core.async_tasks import run_sync_owned
 from free_claude_code.core.json_types import JsonObject
-from free_claude_code.core.token_estimation import initialize_token_estimation
+from free_claude_code.core.token_estimation import warm_token_estimation
 from free_claude_code.core.trace import trace_event
 from free_claude_code.providers.admission_policy import ProviderAdmissionLimits
 from free_claude_code.providers.admission_registry import ProviderAdmissionRegistry
@@ -203,9 +203,9 @@ class ProviderRuntimeManager:
             raise ApplicationUnavailableError("Provider runtime is shutting down.")
 
     def _ensure_encoder(self) -> asyncio.Task[object]:
-        if self._encoder_task is None:
+        if self._encoder_task is None or self._encoder_task.done():
             self._encoder_task = asyncio.create_task(
-                run_sync_owned(initialize_token_estimation)
+                run_sync_owned(warm_token_estimation)
             )
         return self._encoder_task
 
@@ -368,7 +368,6 @@ class ProviderRuntimeManager:
 
     def start_model_list_refresh(self) -> None:
         self._ensure_open()
-        self._ensure_encoder()
         self._start_pass(self._current)
 
     async def refresh_model_list_cache(self) -> ProviderModelRefreshResult:

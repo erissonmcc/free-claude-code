@@ -431,6 +431,7 @@ class ProviderAdmissionController:
         base_delay: float = DEFAULT_UPSTREAM_BASE_DELAY,
         max_delay: float = DEFAULT_UPSTREAM_MAX_DELAY,
         jitter: float = DEFAULT_UPSTREAM_JITTER,
+        coordinate_recovery: bool = True,
     ) -> None:
         limits = ProviderAdmissionLimits(rate_limit, rate_window, max_concurrency)
         if max_attempts <= 0:
@@ -441,7 +442,7 @@ class ProviderAdmissionController:
             raise ValueError("max_delay must be >= base_delay")
         if jitter < 0:
             raise ValueError("jitter must be >= 0")
-
+        self._coordinate_recovery = coordinate_recovery
         self._provider_name = provider_name
         self._max_attempts = max_attempts
         self._base_delay = base_delay
@@ -719,6 +720,27 @@ class ProviderAdmissionController:
         error: Exception,
         status: int | None,
     ) -> None:
+        if not self._coordinate_recovery:
+            # Single attempt per request; a transient 429 must not poison
+            # every model in the provider-wide admission gate.
+            await self._attempt_rejected(execution, permit)
+            logger.warning(
+                "{} on single attempt; keeping other requests independent",
+                self._failure_label(status, error),
+            )
+            trace_event(
+                stage="provider",
+                event="provider.retry.exhausted",
+                source="provider",
+                provider=self._provider_name,
+                request_id=execution.request_id,
+                status_code=status,
+                exc_type=type(error).__name__,
+                attempts=execution.attempts_started,
+                episode_exhausted=False,
+            )
+            return
+
         can_retry = execution.can_attempt
         delay = self._retry_delay(error, execution.attempts_started)
         became_leader = False

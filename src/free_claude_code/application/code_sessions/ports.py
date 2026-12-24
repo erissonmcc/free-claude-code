@@ -72,9 +72,14 @@ class HarnessSelection(Protocol):
     def reasoning_effort(self) -> str | None: ...
 
     @property
+    def service_tier(self) -> str | None: ...
+
+    @property
     def configuration_key(self) -> str: ...
 
-    async def open(self, cwd: str, sink: EventSink) -> HarnessConnection: ...
+    async def open(
+        self, cwd: str, sink: EventSink, *, session_id: str | None = None
+    ) -> HarnessConnection: ...
 
 
 class HarnessFactory(Protocol):
@@ -83,14 +88,18 @@ class HarnessFactory(Protocol):
     def catalog(self) -> CodeCatalog: ...
 
     async def prepare(
-        self, model: str, reasoning_effort: str | None, mode: CodeMode
+        self,
+        model: str,
+        reasoning_effort: str | None,
+        mode: CodeMode,
+        service_tier: str | None = None,
     ) -> HarnessSelection: ...
 
     async def open_history(self, cwd: str, sink: EventSink) -> HarnessConnection: ...
 
 
 class CodeStore(Protocol):
-    async def regenerate(self, session: CodeSession, expected_revision: int, item_id: str, text: str) -> CodeRun: ...
+    async def regenerate(self, session: CodeSession, expected_revision: int, item_id: str, text: str, *, edited_message: str | None = None) -> CodeRun: ...
 
     async def fork(self, source_id: str, expected_revision: int, session: CodeSession, through_item_id: str) -> CodeSession: ...
 
@@ -141,6 +150,10 @@ class CodeStore(Protocol):
 
     async def pending_deletions(self) -> tuple[CodeSession, ...]: ...
 
+    async def waiting_quota_sessions(self) -> tuple[str, ...]: ...
+
+    async def claim_restart_continuations(self) -> tuple[tuple[str, str, int, int | None], ...]: ...
+
     async def is_deleted(self, session_id: str) -> bool: ...
 
     async def get_run(self, session_id: str, run_id: str) -> CodeRun | None: ...
@@ -164,7 +177,7 @@ class CodeStore(Protocol):
     ) -> CodeSession: ...
 
     async def admit_run(
-        self, session: CodeSession, run: CodeRun, item: CodeItem, expected_revision: int
+        self, session: CodeSession, run: CodeRun, item: CodeItem | None, expected_revision: int
     ) -> tuple[CodeSession, CodeRun]: ...
 
     async def claim_prompt(
@@ -185,7 +198,9 @@ class CodeStore(Protocol):
 
 
 class CodeApplicationPort(Protocol):
-    async def regenerate(self, session_id: str, item_id: str, revision: int, search: bool = False) -> CodeRun: ...
+    def is_codex_continuation(self, session_id: str) -> bool: ...
+
+    async def regenerate(self, session_id: str, item_id: str, revision: int, search: bool = False, *, edited_text: str | None = None, persistent_minutes: int | None = None, attachment_ids: Sequence[str] = (), keep_existing_attachments: bool = True) -> CodeRun: ...
 
     async def fork_session(self, session_id: str, new_session_id: str, item_id: str, revision: int) -> CodeSession: ...
 
@@ -206,7 +221,7 @@ class CodeApplicationPort(Protocol):
     ) -> CodeSession: ...
 
     async def list_sessions(
-        self, cursor: tuple[int, str] | None = None, limit: int = 25, query: str = ""
+        self, cursor: tuple[int, str] | None = None, limit: int = 25, query: str = "", *, include_cli: bool = False
     ) -> CodePage: ...
 
     async def get_detail(
@@ -217,7 +232,11 @@ class CodeApplicationPort(Protocol):
         include_item_ids: Sequence[str] = (),
     ) -> CodeDetail: ...
 
-    async def subscribe(self) -> tuple[EventSubscription, JsonObject]: ...
+    async def subscribe(
+        self, last_event_id: str | None = None
+    ) -> tuple[EventSubscription, JsonObject]: ...
+
+    async def sync_project_cwd(self, session_id: str) -> CodeSession | None: ...
 
     async def update_settings(
         self, session_id: str, revision: int, changes: JsonObject
@@ -232,6 +251,9 @@ class CodeApplicationPort(Protocol):
         *,
         expected_epoch: str,
         attachment_ids: Sequence[str] = (),
+        retry_of: str | None = None,
+        continue_of: str | None = None,
+        prompt_original: str | None = None,
     ) -> CodeRun: ...
 
     async def send_message(
@@ -242,9 +264,13 @@ class CodeApplicationPort(Protocol):
         text: str,
         *,
         expected_epoch: str,
+        attachment_ids: Sequence[str] = (),
+        prompt_original: str | None = None,
     ) -> JsonObject: ...
 
     async def upload_attachment(self, session_id: str, upload) -> JsonObject: ...
+
+    async def schedule_quota_start(self, session_id: str, run_id: str) -> CodeRun: ...
 
     async def stop(self, session_id: str, operation_id: str) -> CodeRun: ...
 

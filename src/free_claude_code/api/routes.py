@@ -1,7 +1,7 @@
 """FastAPI route handlers."""
 
-import re
 from collections.abc import Mapping
+from functools import partial
 from typing import Annotated, Any, cast
 
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, Request, Response
@@ -29,7 +29,6 @@ from free_claude_code.core.json_types import JsonObject
 from free_claude_code.core.openai_responses import OpenAIResponsesRequest
 from free_claude_code.core.trace import trace_event
 
-from . import screen_share
 from .compact_history import restore_compact_history
 from .dependencies import (
     get_services,
@@ -50,38 +49,7 @@ from .ports import ApiServices
 from .request_errors import ordinary_application_error_response
 from .request_ids import get_request_id
 from .response_streams import bind_response_lifetime
-from .screen_share import (
-    ScreenShareSnapshot,
-    inject_claude_storyboard,
-    inject_codex_storyboard,
-    is_eligible_claude_request,
-    is_eligible_codex_request,
-)
-
 router = APIRouter()
-
-_VISION_REJECTION_RE = re.compile(
-    r"(?:\bimages?\b|\bvision\b|\bmultimodal\b|media_type|\bmedia\b)",
-    re.IGNORECASE,
-)
-
-
-def _is_vision_rejection_error(exc: ApplicationError) -> bool:
-    return exc.status_code == 400 and bool(_VISION_REJECTION_RE.search(exc.message or ""))
-
-
-def _is_vision_rejection_response(response: object) -> bool:
-    if not isinstance(response, Response) or response.status_code != 400:
-        return False
-    body = getattr(response, "body", b"")
-    if isinstance(body, (bytes, bytearray)):
-        text = body.decode("utf-8", errors="ignore")
-    elif isinstance(body, str):
-        text = body
-    else:
-        return False
-    return bool(_VISION_REJECTION_RE.search(text))
-
 
 def _provider_resolver(lease: RequestRuntimeLease) -> ProviderResolver:
     return lambda provider_type: resolve_provider(provider_type, lease=lease)
@@ -93,7 +61,6 @@ async def _create_messages_response(
     *,
     request_id: str,
     request_headers: Mapping[str, str] | None = None,
-    fcc_session_id: str | None = None,
 ) -> object:
     lease: RequestRuntimeLease | None = None
     try:
@@ -135,23 +102,6 @@ async def _create_messages_response(
                 original_messages_request = request_data
             await lease.wait_for_token_estimation()
 
-        injected_snapshot: ScreenShareSnapshot | None = None
-        active_native_request = original_native_request
-        active_messages_request = original_messages_request
-        if is_eligible_claude_request(raw, request_headers, fcc_session_id):
-            injected_snapshot = await screen_share.SCREEN_SHARE_STORE.claim_for_injection(
-                harness="claude",
-                session_id=fcc_session_id,
-            )
-            if injected_snapshot is not None:
-                injected_raw = inject_claude_storyboard(raw, injected_snapshot)
-                if native:
-                    active_native_request = NativeMessagesRequest(injected_raw)
-                else:
-                    active_messages_request = MessagesRequest.model_validate(
-                        injected_raw
-                    )
-
         handler = MessagesHandler(
             lease.settings,
             web_tools=services.web_tools,
@@ -177,38 +127,10 @@ async def _create_messages_response(
             assert messages_req is not None
             return await handler.create(messages_req, request_id=request_id)
 
-        try:
-            response = await _dispatch(
-                native_req=active_native_request,
-                messages_req=active_messages_request,
-            )
-        except ApplicationError as exc:
-            if injected_snapshot is not None and _is_vision_rejection_error(exc):
-                logger.warning(
-                    "Screen-share image rejected by upstream (status=400, request_id={}); "
-                    "retrying once without screen-share attachment: {}",
-                    request_id,
-                    exc.message,
-                )
-                response = await _dispatch(
-                    native_req=original_native_request,
-                    messages_req=original_messages_request,
-                )
-            else:
-                raise
-        else:
-            if injected_snapshot is not None and _is_vision_rejection_response(
-                response
-            ):
-                logger.warning(
-                    "Screen-share image rejected by upstream HTTP 400 response (request_id={}); "
-                    "retrying once without screen-share attachment",
-                    request_id,
-                )
-                response = await _dispatch(
-                    native_req=original_native_request,
-                    messages_req=original_messages_request,
-                )
+        response = await _dispatch(
+            native_req=original_native_request,
+            messages_req=original_messages_request,
+        )
     except ApplicationError as exc:
         if lease is not None:
             await lease.release()
@@ -231,21 +153,17 @@ async def _create_responses_response(
     *,
     request_id: str,
     request_headers: Mapping[str, str] | None = None,
-    fcc_session_id: str | None = None,
 ) -> object:
     lease: RequestRuntimeLease | None = None
+    async def release_request():
+        from free_claude_code.providers.openai_responses.local_video import unbind_request_session
+        unbind_request_session(request_id)
+        if lease is not None:
+            await lease.release()
+
     try:
         lease = await services.requests.acquire()
         await lease.wait_for_token_estimation()
-        original_request_data = request_data
-        injected_snapshot: ScreenShareSnapshot | None = None
-        if is_eligible_codex_request(request_data, request_headers, fcc_session_id):
-            injected_snapshot = await screen_share.SCREEN_SHARE_STORE.claim_for_injection(
-                harness="codex",
-                session_id=fcc_session_id,
-            )
-            if injected_snapshot is not None:
-                request_data = inject_codex_storyboard(request_data, injected_snapshot)
         handler = ResponsesHandler(
             lease.settings,
             provider_resolver=_provider_resolver(lease),
@@ -254,47 +172,19 @@ async def _create_responses_response(
             model_info_lookup=lease.model_info,
             usage_recorder=services.admin.record_token_usage,
         )
-        try:
-            response = await handler.create(request_data, request_id=request_id)
-        except ApplicationError as exc:
-            if injected_snapshot is not None and _is_vision_rejection_error(exc):
-                logger.warning(
-                    "Screen-share image rejected by upstream (status=400, request_id={}); "
-                    "retrying once without screen-share attachment: {}",
-                    request_id,
-                    exc.message,
-                )
-                response = await handler.create(
-                    original_request_data, request_id=request_id
-                )
-            else:
-                raise
-        else:
-            if injected_snapshot is not None and _is_vision_rejection_response(
-                response
-            ):
-                logger.warning(
-                    "Screen-share image rejected by upstream HTTP 400 response (request_id={}); "
-                    "retrying once without screen-share attachment",
-                    request_id,
-                )
-                response = await handler.create(
-                    original_request_data, request_id=request_id
-                )
+        response = await handler.create(request_data, request_id=request_id)
     except ApplicationError as exc:
-        if lease is not None:
-            await lease.release()
+        await release_request()
         return ordinary_application_error_response(
             exc,
             wire_api="responses",
             request_id=request_id,
         )
     except BaseException:
-        if lease is not None:
-            await lease.release()
+        await release_request()
         raise
     assert lease is not None
-    return await bind_response_lifetime(response, lease.release)
+    return await bind_response_lifetime(response, release_request)
 
 
 def _probe_response(allow: str) -> Response:
@@ -309,12 +199,19 @@ async def create_message(
     _auth=Depends(require_anthropic_proxy_auth),
 ):
     """Create a message (JSON by default; stream=true returns Anthropic SSE)."""
-    return await _create_messages_response(
-        services,
-        cast(JsonObject, request_data),
-        request_id=get_request_id(request),
-        request_headers=request.headers,
-    )
+    from free_claude_code.core.visual_preview_delivery import HEADER, allow_visual_preview
+
+    nonce = request.headers.get(HEADER)
+    headers = request.headers if nonce is None else {
+        key: value for key, value in request.headers.items() if key.lower() != HEADER
+    }
+    with allow_visual_preview(nonce):
+        return await _create_messages_response(
+            services,
+            cast(JsonObject, request_data),
+            request_id=get_request_id(request),
+            request_headers=headers,
+        )
 
 
 @router.post("/s/{fcc_session_id}/v1/messages")
@@ -325,14 +222,23 @@ async def create_session_message(
     services: ApiServices = Depends(get_services),
     _auth=Depends(require_anthropic_proxy_auth),
 ):
-    """Session-scoped Anthropic Messages route enabling live screen-share injection."""
-    return await _create_messages_response(
-        services,
-        cast(JsonObject, request_data),
-        request_id=get_request_id(request),
-        request_headers=request.headers,
-        fcc_session_id=fcc_session_id,
-    )
+    """Session-scoped Anthropic Messages route."""
+    req_id = get_request_id(request)
+    from free_claude_code.core.visual_preview_delivery import HEADER, allow_visual_preview
+    from free_claude_code.providers.openai_responses import local_video as fcc_video
+
+    nonce=request.headers.get(HEADER)
+    forwarded={key:value for key,value in request.headers.items() if key.lower()!=HEADER}
+    with allow_visual_preview(nonce) as uploads:
+        if services.code is not None:
+            fcc_video.bind_request_session(req_id,fcc_session_id,services.code.record_proxy_tool_call,
+                run_id=services.code.active_proxy_run_id(fcc_session_id),allowed_uploads=uploads or None)
+            messages=request_data.get("messages")
+            projected=services.code.project_proxy_graphics_context(fcc_session_id,messages)
+            if projected is not messages:
+                request_data={**request_data,"messages":projected}
+        return await _create_messages_response(services,cast(JsonObject,request_data),
+            request_id=req_id,request_headers=forwarded)
 
 
 @router.api_route("/v1/messages", methods=["HEAD", "OPTIONS"])
@@ -353,8 +259,29 @@ async def create_response(
         services,
         request_data,
         request_id=get_request_id(request),
-        request_headers=request.headers,
+        request_headers={k: v for k,v in request.headers.items() if k.lower() != "x-fcc-work-visual"},
     )
+
+
+_CODEX_ABORT_NOTICE = (
+    "<turn_aborted>\nThe user interrupted the previous turn on purpose. "
+    "Any running unified exec processes may still be running in the background. "
+    "If any tools/commands were aborted, they may have partially executed.\n</turn_aborted>"
+)
+
+
+def _without_codex_abort_notice(data: OpenAIResponsesRequest) -> OpenAIResponsesRequest:
+    # Codex replays the interruption as a user message even for turn/start with no input.
+    items = data.input
+    if isinstance(items, list):
+        for index in range(len(items) - 1, -1, -1):
+            item = items[index]
+            if (
+                isinstance(item, dict) and item.get("role") == "user"
+                and item.get("content") == [{"type": "input_text", "text": _CODEX_ABORT_NOTICE}]
+            ):
+                return data.model_copy(update={"input": items[:index] + items[index + 1:]})
+    return data
 
 
 @router.post("/s/{fcc_session_id}/v1/responses")
@@ -365,13 +292,30 @@ async def create_session_response(
     services: ApiServices = Depends(get_services),
     _auth=Depends(require_proxy_auth),
 ):
-    """Session-scoped OpenAI Responses route enabling live screen-share injection."""
+    """Session-scoped OpenAI Responses route."""
+    from free_claude_code.providers.openai_responses import local_video as fcc_video
+    req_id = get_request_id(request)
+    capability = request.headers.get("x-fcc-work-visual")
+    forwarded = {key: value for key, value in request.headers.items()
+                 if key.lower() != "x-fcc-work-visual"}
+    if services.code is not None:
+        if services.code.is_codex_continuation(fcc_session_id):
+            request_data = _without_codex_abort_notice(request_data)
+        generation = (services.code.proxy_visual_generation(fcc_session_id, capability)
+                      if capability and fcc_video.enabled(forwarded) else None)
+        visual = partial(services.code.record_proxy_visual, capability=capability) if generation else None
+        fcc_video.bind_request_session(req_id, fcc_session_id, services.code.record_proxy_tool_call,
+            run_id=services.code.active_proxy_run_id(fcc_session_id),
+            workspace=services.code.active_proxy_workspace(fcc_session_id),
+            on_visual=visual, visual_generation=generation)
+        projected = services.code.project_proxy_graphics_context(fcc_session_id,request_data.input)
+        if projected is not request_data.input:
+            request_data = request_data.model_copy(update={"input":projected})
     return await _create_responses_response(
         services,
         request_data,
-        request_id=get_request_id(request),
-        request_headers=request.headers,
-        fcc_session_id=fcc_session_id,
+        request_id=req_id,
+        request_headers=forwarded,
     )
 
 

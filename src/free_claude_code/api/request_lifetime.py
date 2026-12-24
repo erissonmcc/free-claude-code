@@ -4,7 +4,7 @@ import asyncio
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from .screen_share import normalize_session_proxy_path
+from .proxy_paths import normalize_session_proxy_path
 
 _CLIENT_OWNED_PATHS = frozenset(
     {

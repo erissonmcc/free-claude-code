@@ -46,6 +46,9 @@ class ConnectedAccountStatus:
         ConnectedAccountLoginMode.DEVICE,
     )
     default_login_mode: ConnectedAccountLoginMode = ConnectedAccountLoginMode.BROWSER
+    supports_multi_account: bool = False
+    active_account_id: str | None = None
+    accounts: tuple[JsonObject, ...] = ()
 
     def as_dict(self) -> JsonObject:
         """Serialize only the explicitly safe status contract."""
@@ -60,6 +63,11 @@ class ConnectedAccountStatus:
             ],
             "default_login_mode": self.default_login_mode.value,
         }
+        if self.supports_multi_account or self.accounts:
+            payload["supports_multi_account"] = self.supports_multi_account
+            payload["accounts"] = list(self.accounts)
+            if self.active_account_id is not None:
+                payload["active_account_id"] = self.active_account_id
         optional_fields: tuple[tuple[str, JsonValue], ...] = (
             ("attempt_id", self.attempt_id),
             ("email", self.email),
